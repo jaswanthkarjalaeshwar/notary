@@ -105,8 +105,9 @@ class Workspace:
             report.degrade("partial", "%d file(s) could not be parsed" % len(index.parse_errors))
         others = len([f for f in index.files if not f.lower().endswith((".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs",
                                                                          ".cjs", ".mts", ".cts"))])
-        report.note("Static analysis covers Python and JavaScript/TypeScript; %d other file(s) were listed but not "
-                    "analysed for symbols." % others)
+        if others:
+            report.note("Static analysis covers Python and JavaScript/TypeScript; %d other file(s) were listed but not "
+                        "analysed for symbols." % others)
         report.resources.update({"files_read": self.fs.files_read, "bytes_read": self.fs.bytes_read,
                                  "git_calls": self.git.calls if self.git else 0})
 
