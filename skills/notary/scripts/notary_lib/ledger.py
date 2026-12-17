@@ -481,8 +481,12 @@ class LedgerBuilder:
         if not impl:
             ctx["uncertainty"].append("No file or symbol could be linked to this item.")
             return "untested", "I3", "implementation_not_located"
-        real = [i for i in impl if not i["placeholder"]]
-        if not real:
+        symbol_paths = {i["path"] for i in impl if i["symbol"]}
+        considered = [i for i in impl if i["symbol"] or i["path"] not in symbol_paths]
+        named_placeholders = [i for i in considered if i["placeholder"] and i["via"] == "explicit_symbol"]
+        real = [i for i in considered if not i["placeholder"]]
+        if named_placeholders or not real:
+            impl = [i for i in considered if i["placeholder"]]
             fid = self.findings.add(
                 "false_completion", "claimed_placeholder",
                 "%s %s points at placeholder code (%s)" % (entry["source"].replace("_", " "), entry["label"],
@@ -492,9 +496,9 @@ class LedgerBuilder:
                 details={"entry": entry["label"]}, key=(entry["source"], entry["label"], "placeholder"))
             ctx["findings"].append(fid)
             return "failed", "I2", "placeholder_implementation"
-        if len(real) < len(impl):
+        if len(real) < len(considered):
             ctx["uncertainty"].append("Some located code is a placeholder: %s." % ", ".join(
-                i["symbol"] or i["path"] for i in impl if i["placeholder"])[:200])
+                i["symbol"] or i["path"] for i in considered if i["placeholder"])[:200])
         related = self.related_tests(entry, real, test_refs)
         rows = self._record_tests(ctx, related)
         executed = [r for r in rows if r["runtime"]]

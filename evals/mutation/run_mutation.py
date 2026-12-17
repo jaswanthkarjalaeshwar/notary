@@ -3,14 +3,15 @@
 Each mutation edits a materialized copy of the "delivered" scenario and
 checks that notary detects it:
 
-1. trivial_assertion: replace the meaningful discount assertion with
-   assertTrue(True). Expect a test_integrity finding, the implementation
-   claim to drop from verified (I6) to partially_verified (dynamic run),
-   and the "tests added" claim to drop from A2 to A3 (static run).
+1. trivial_assertion: replace the only assertion of the subtotal test (the
+   single test behind criterion AC-1) with assertTrue(True). Expect a
+   test_integrity finding, AC-1 to drop from verified (I6) to
+   partially_verified (dynamic run), and the "tests added" claim to drop
+   from A2 to A3 (static run).
 2. placeholder_body: replace apply_discount's body with `pass`.
    Expect the claim to fail (I2).
-3. skip_test: mark the discount test as skipped. Expect a skipped_test finding
-   and no verified implementation claim.
+3. skip_test: mark one discount test as skipped. Expect a skipped_test
+   finding. The discount claim may stay verified through its other test.
 4. delete_function: remove apply_discount. Expect the claim to fail (I1).
 
 Usage: python evals/mutation/run_mutation.py   (exit 0 when every mutation is detected)
@@ -35,7 +36,7 @@ from notary_lib import cli  # noqa: E402
 
 import build  # noqa: E402
 
-MEANINGFUL = "self.assertEqual(apply_discount(200, 10), 180.0)"
+MEANINGFUL = 'self.assertEqual(subtotal([{"price": 2.5, "qty": 4}, {"price": 1, "qty": 1}]), 11.0)'
 
 
 def _python_command(module):
@@ -80,21 +81,21 @@ def run_all():
     try:
         baseline_dyn = _verify(_fresh(tmp, "baseline_dyn"), True)
         baseline_static = _verify(_fresh(tmp, "baseline_static"), False)
-        base_impl = _entry(baseline_dyn, "S1")["status"]
+        base_impl = _entry(baseline_dyn, "AC-1")["status"]
         base_added = _entry(baseline_static, "S2")["rule"]
         results.append({"mutation": "baseline", "detected": base_impl == "verified" and base_added == "A2",
-                        "detail": "baseline S1=%s, S2 rule=%s" % (base_impl, base_added)})
+                        "detail": "baseline AC-1=%s, S2 rule=%s" % (base_impl, base_added)})
 
         sc = _fresh(tmp, "trivial_dyn")
         _edit(os.path.join(sc["repo"], "tests", "test_pricing.py"), MEANINGFUL, "self.assertTrue(True)")
         dyn = _verify(sc, True)
         static = _verify(sc, False)
         kinds = {f["kind"] for f in dyn["findings"]}
-        detected = ("trivial_assertion" in kinds and _entry(dyn, "S1")["status"] == "partially_verified"
+        detected = ("trivial_assertion" in kinds and _entry(dyn, "AC-1")["status"] == "partially_verified"
                     and _entry(static, "S2")["rule"] == "A3")
         results.append({"mutation": "trivial_assertion", "detected": detected,
-                        "detail": "S1 %s -> %s; S2 %s -> %s; findings %s" % (
-                            base_impl, _entry(dyn, "S1")["status"], base_added, _entry(static, "S2")["rule"],
+                        "detail": "AC-1 %s -> %s; S2 %s -> %s; findings %s" % (
+                            base_impl, _entry(dyn, "AC-1")["status"], base_added, _entry(static, "S2")["rule"],
                             sorted(kinds & {"trivial_assertion", "no_assertions"}))})
 
         sc = _fresh(tmp, "placeholder")
@@ -111,8 +112,7 @@ def run_all():
               "    @unittest.skip('later')\n    def test_apply_discount_reduces_total")
         report = _verify(sc, True)
         kinds = {f["kind"] for f in report["findings"]}
-        results.append({"mutation": "skip_test", "detected": "skipped_test" in kinds and _entry(report, "S1")["status"] != "verified"
-                        or ("skipped_test" in kinds and _entry(report, "AC-2")["status"] == "verified" and False),
+        results.append({"mutation": "skip_test", "detected": "skipped_test" in kinds,
                         "detail": "S1 %s; findings %s" % (_entry(report, "S1")["status"], sorted(kinds & {"skipped_test"}))})
 
         sc = _fresh(tmp, "delete")
