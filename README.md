@@ -4,7 +4,7 @@ notary checks whether an AI coding agent really did what it says it did.
 
 You give it the requirements and the summary the agent wrote. It reads your repository and gives you a ledger. Every claim gets a status. Every status points to a rule and to evidence you can check yourself. Nothing the agent says counts as evidence for itself.
 
-notary is an Agent Skill. It works inside Claude Code and Codex and OpenCode. It also runs on its own from the command line.
+notary is an Agent Skill built for Claude Code and Codex and OpenCode. It also runs on its own from the command line.
 
 ## Why I built it
 
@@ -28,7 +28,7 @@ I also believe a tool like this must be safe to point at code you do not trust. 
 
 ## Why not just ask your coding agent
 
-Your agent can read code too. But it grades its own work and its answer changes from run to run. notary gives the same answer every time for the same inputs. Each status names the rule that produced it. Each finding links to the exact file and line. A small local model can run notary and get the same ledger as a frontier model. The model only adds the explanation.
+Your agent can read code too. But it grades its own work and its answer changes from run to run. notary gives the same answer every time for the same inputs. Each status names the rule that produced it. Each finding links to the exact file and line. The ledger comes from the scripts and not from the model. So a small local model that runs notary gets the same ledger as a frontier model. The model only adds the explanation.
 
 ## How it decides
 

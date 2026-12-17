@@ -11,7 +11,7 @@ The gate is advisory. notary never deploys, merges or approves anything. `verify
 
 ## Procedure
 
-1. Check ledger consistency. An entry whose status does not match its rule, that cites evidence missing from the ledger, or that is verified by an execution rule (I6, T1) without execution evidence observed by notary is treated as untested and listed in `inconsistent_entries`. This catches hand-edited ledgers.
+1. Check ledger consistency. An entry whose status does not match its rule, that cites evidence missing from the ledger, or that is verified by an execution rule (I6, T1) without execution evidence observed by notary is treated as untested and listed in `inconsistent_entries`. This catches hand-edited statuses. It cannot catch a ledger whose evidence items were forged as well: the gate checks internal consistency, not truth. To trust a ledger from someone else, re-run `verify` (the manifest lists the inputs and their hashes).
 2. Skip not_applicable items.
 3. If nothing remains: insufficient_evidence. If the policy requires criteria and none were supplied: insufficient_evidence.
 4. not_ready if any item has a status in `not_ready.statuses`, or any finding has severity at least `not_ready.min_finding_severity` in `not_ready.finding_categories`.

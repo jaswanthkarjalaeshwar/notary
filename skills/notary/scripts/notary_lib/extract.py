@@ -13,6 +13,7 @@ import re
 from .sanitize import clean_line
 
 MAX_ITEMS = 2000
+MAX_ITEM_CHARS = 4000
 CLAIM_TYPES = (
     "tests_pass", "deployed", "tests_added", "fixed", "removed", "integrated", "performance",
     "documented", "refactored", "implemented", "other",
@@ -463,7 +464,7 @@ def build_entries(text: str, source: str):
     prefix = {"agent_summary": "S", "criteria": "C", "plan": "P", "user": "U"}.get(source, "X")
     any_rfc = any(_RFC_UPPER.search(it.raw) or _RFC_LOWER.search(it.raw) for it in items)
     for item in items:
-        raw = item.raw.strip()
+        raw = item.raw.strip()[:MAX_ITEM_CHARS]
         if not raw:
             continue
         parts = [raw]
