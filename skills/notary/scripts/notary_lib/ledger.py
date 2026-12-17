@@ -85,6 +85,7 @@ _DEPLOY_FILES = re.compile(r"(?:^|/)(?:Dockerfile|docker-compose\.ya?ml|vercel\.
                            r"render\.ya?ml|app\.ya?ml|Procfile|serverless\.ya?ml|k8s/|helm/|\.github/workflows/[^/]*deploy)", re.I)
 _DOC_WORDS = {"readme", "docs", "doc", "documentation", "document", "documented", "guide", "setup", "usage",
               "instructions", "section", "changelog", "step", "steps", "api"}
+ENV_CLASSES = ("missing_dependency", "environment", "timeout", "executable_missing")
 _INTEGRITY_BLOCKING = {"no_assertions", "trivial_assertion", "skipped_test", "early_return", "disabled_assertion",
                        "swallowed_assertion", "mocks_unit_under_test", "hardcoded_success", "todo_test"}
 
@@ -112,19 +113,27 @@ class LedgerBuilder:
     def _aggregate_runs(self):
         out = {}
         for run in self.runs:
-            for test_id, outcome in run.get("case_outcomes", {}).items():
+            outcomes = run.get("case_outcomes", {})
+            for test_id, outcome in outcomes.items():
                 rec = out.setdefault(test_id, {"outcomes": [], "evidence": [], "failure_class": None})
                 rec["outcomes"].append(outcome)
                 rec["evidence"].append(run["evidence_id"])
-                if outcome in ("failed", "error") and run.get("failure_class") not in (None, "none", "assertion", "unknown"):
+                if outcome in ("failed", "error") and run.get("failure_class") in ENV_CLASSES:
                     rec["failure_class"] = run.get("failure_class")
             for test_id in run.get("targeted_test_ids", []):
-                if test_id in run.get("case_outcomes", {}):
+                if test_id in outcomes:
                     continue
+                rec = out.setdefault(test_id, {"outcomes": [], "evidence": [], "failure_class": None})
                 if run.get("exit_code") == 0 and not run.get("timed_out"):
-                    rec = out.setdefault(test_id, {"outcomes": [], "evidence": [], "failure_class": None, "coarse": True})
                     rec["outcomes"].append("passed_coarse")
-                    rec["evidence"].append(run["evidence_id"])
+                elif not outcomes:
+                    # The command failed before reporting per-test results (for example an import error).
+                    rec["outcomes"].append("error")
+                    if run.get("failure_class") in ENV_CLASSES:
+                        rec["failure_class"] = run.get("failure_class")
+                else:
+                    continue
+                rec["evidence"].append(run["evidence_id"])
         for rec in out.values():
             fine = [o for o in rec["outcomes"] if o != "passed_coarse"]
             rec["flaky"] = "passed" in fine and any(o in ("failed", "error") for o in fine)
@@ -278,12 +287,14 @@ class LedgerBuilder:
     def related_tests(self, entry, impl, test_refs):
         index = self.index
         found = {}
+        symbol_files = {item["path"] for item in impl if item.get("_sym") is not None}
         for item in impl:
             sym = item.get("_sym")
             if sym is not None:
                 for test in index.tests_for_symbol(sym):
                     found.setdefault(test["id"], (test, "references_symbol"))
-            elif item["kind"] == "file":
+            elif item["kind"] == "file" and item["path"] not in symbol_files:
+                # A file-only claim: tests importing the file are related, but weakly.
                 for test in index.tests:
                     if item["path"] in index.imports_of.get(test["path"], set()):
                         found.setdefault(test["id"], (test, "imports_file"))
@@ -500,10 +511,20 @@ class LedgerBuilder:
             cls = env_failed[0]["runtime"]["failure_class"]
             ctx["uncertainty"].append("Related test could not run in this environment (%s)." % cls.replace("_", " "))
             return "blocked", "I5", cls
-        explicit_trace = any(i["explicit"] for i in real) or any(r["relation"] in ("criterion_label", "explicit_reference")
-                                                                for r in rows)
+        if entry["source"] == "criteria":
+            crit_tokens = set(extract.content_tokens(entry["text"]))
+            for r in rows:
+                test_tokens = set(extract.content_tokens(r["test"]["name"] + " " + r["test"].get("docstring", "")))
+                if len(crit_tokens & test_tokens) >= 3 and r["relation"] == "references_symbol":
+                    r["relation"] = "test_name_matches_criterion"
+                    for t in ctx["tests"]:
+                        if t["id"] == r["test"]["id"]:
+                            t["relation"] = r["relation"]
+        explicit_trace = any(i["explicit"] for i in real) or any(
+            r["relation"] in ("criterion_label", "explicit_reference", "test_name_matches_criterion") for r in rows)
         stub = any(i["constant_return"] for i in real)
-        qualified = [r for r in executed if r["runtime"]["outcome"] == "passed" and r["meaningful"]]
+        qualified = [r for r in executed if r["runtime"]["outcome"] == "passed" and r["meaningful"]
+                     and r["relation"] != "imports_file"]
         if qualified and explicit_trace and not stub:
             return "verified", "I6", "related_test_passed"
         # Partial: explain precisely what is missing.
@@ -559,18 +580,27 @@ class LedgerBuilder:
             ctx["uncertainty"].append("Execution was requested but blocked: %s." % "; ".join(self.dynamic.get("reasons", [])[:2]))
             return "blocked", "T5", "execution_blocked"
         if runs:
-            classes = {r.get("failure_class") for r in runs}
             parsed = [r for r in runs if r.get("results") and r["results"].get("totals")]
-            hard_fail = [r for r in runs if (r.get("exit_code") not in (0, None) or r.get("timed_out")) and
-                         r.get("failure_class") in (None, "assertion", "unknown")]
-            parsed_fail = [r for r in parsed if r["results"]["totals"]["failed"] or r["results"]["totals"]["errors"]]
-            if hard_fail or [r for r in parsed_fail if r.get("failure_class") in (None, "assertion", "unknown", "none")]:
+            flaky_ids = {t for t, rec in self.test_outcomes.items() if rec.get("flaky")}
+            hard_fail = False
+            env_classes = []
+            for r in runs:
+                if r.get("failure_class") in ENV_CLASSES:
+                    env_classes.append(r["failure_class"])
+                    continue
+                totals = (r.get("results") or {}).get("totals")
+                if totals:
+                    failed_ids = [t for t, o in r.get("case_outcomes", {}).items() if o in ("failed", "error")]
+                    if totals["failed"] + totals["errors"] > len([t for t in failed_ids if t in flaky_ids]):
+                        hard_fail = True
+                elif r.get("exit_code") not in (0, None) or r.get("timed_out"):
+                    hard_fail = True
+            if hard_fail:
                 ctx["uncertainty"].append("Tests failed when executed in this run.")
                 return "failed", "T2", "tests_failed"
-            env = [c for c in classes if c in ("missing_dependency", "environment", "timeout", "executable_missing")]
-            if env:
-                ctx["uncertainty"].append("Tests could not run in this environment (%s)." % env[0].replace("_", " "))
-                return "blocked", "T5", env[0]
+            if env_classes:
+                ctx["uncertainty"].append("Tests could not run in this environment (%s)." % env_classes[0].replace("_", " "))
+                return "blocked", "T5", env_classes[0]
             if not parsed:
                 ctx["uncertainty"].append("Commands exited 0 but produced no parseable test results.")
                 return "partially_verified", "T3", "exit_status_only"

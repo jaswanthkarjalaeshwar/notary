@@ -182,8 +182,8 @@
         "requested": {"type": "boolean"},
         "state": {"enum": ["not_requested", "blocked", "completed", "partial"]},
         "reasons": {"type": "array", "items": {"type": "string"}},
-        "isolation": {"type": "object"},
-        "preflight": {"type": "object"},
+        "isolation": {"type": ["object", "null"]},
+        "preflight": {"type": ["object", "null"]},
         "runs": {"type": "array"}
       }
     },
