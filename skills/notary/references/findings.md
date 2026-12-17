@@ -1,0 +1,62 @@
+# Findings catalog
+
+Findings are patterns with evidence, never accusations. A skipped test can be deliberate and a placeholder can be planned. Report them as "notary found X at Y (evidence Z)" and let the user judge intent. Severity reflects how much the pattern can hide a defect.
+
+## test_integrity
+
+| Kind | Severity | Meaning |
+|---|---|---|
+| no_assertions | medium | The test has no assert, assertion call or raises check. |
+| trivial_assertion | medium (low if other assertions exist) | `assert True`, `x == x`, `assertEqual(1, 1)`, `expect(true).toBe(true)`. |
+| skipped_test | medium | Unconditional skip: decorator, `skipif(True)`, `xit`, `.skip`, a skip call or a bare `return` as the first statement. Conditional skips (platform checks) are not reported. |
+| focused_test | high | `.only`, `fit`, `fdescribe`: the rest of the suite stops running. |
+| xfail_test, todo_test | low | Expected failures and `test.todo` placeholders. |
+| early_return, disabled_assertion | high, medium | Assertions after a `return` or inside an always false condition never run. |
+| commented_assertion | medium or low | Assertions commented out inside the test. |
+| swallowed_assertion | high | An except or catch around assertions that never re-raises. |
+| mocks_unit_under_test | high | The test patches the function it is named after and calls it (heuristic, medium confidence). |
+| hardcoded_success | high | The test asserts on values it builds itself and calls no code (no fixtures either). |
+| assertion_changed | medium (low when the new value appears in the criteria) | A diff changed only the expected literal of an assertion. Check that a requirement change justifies it. |
+| ci_hides_failures | high or medium | `continue-on-error`, `\|\| true`, `exit 0`, `--passWithNoTests`, ignored test paths, tox `ignore_outcome`. |
+
+A test with any medium or higher integrity finding never verifies a claim.
+
+## false_completion
+
+| Kind | Severity | Meaning |
+|---|---|---|
+| missing_claimed_implementation | high | The item names a file or symbol that does not exist (complete scan). |
+| claimed_placeholder | high | The item points at placeholder code. |
+| placeholder | high in changed code, else medium | `pass`, `...`, docstring only, `raise NotImplementedError` (abstract methods, Protocols, overloads, `.pyi` stubs and overridden base methods are exempt), `throw new Error("not implemented")`, empty JS function bodies. |
+| constant_return_stub | medium or low | A function named like logic (validate, charge, is_valid) returns a literal regardless of input. Caps the claim at partially_verified. |
+| claim_not_in_diff | medium | New work is claimed but the located code did not change in the diff. |
+| todo_in_changed_code | low | TODO or FIXME added in the diff. |
+| empty_error_handler | medium in changed code, else low | `except: pass`, empty `catch {}`, `.catch(() => {})`. Optional imports are info. |
+| unconnected_component | medium or low | An exported UI component nothing imports or renders. |
+| missing_route | medium | Frontend `fetch` or `axios` calls a same origin path that no route in the repository serves. Routes built dynamically are not seen. |
+| lorem_ipsum, mock_data | medium or low | Placeholder text or literal mock data in non-test code. |
+| unsupported_deployment_claim | medium | A deployment is claimed without external evidence. |
+| unverified_integration | low | A live third party integration cannot be observed locally. |
+
+## evidence_integrity
+
+| Kind | Severity | Meaning |
+|---|---|---|
+| artifact_inconsistent | high | Declared counts disagree with listed cases, or the status disagrees with failures. |
+| artifact_unknown_tests | high | The artifact lists tests that do not exist in the repository. |
+| artifact_contradicts_source | high | The artifact reports a pass for a test that is skipped in source. |
+| artifact_stale | medium | Older than the last change to the relevant files, or references another commit. |
+| artifact_timestamp_anomaly | medium | Timestamps in the future or later than the file itself. |
+| diff_mismatch | high | A supplied diff adds lines that are not in the repository. The diff is not used. |
+
+## traceability
+
+| Kind | Severity | Meaning |
+|---|---|---|
+| contradictory_criteria | medium | Two criteria conflict; an unresolved question asks which applies. |
+| untraced_requirement | medium | No code could be linked to a criterion. |
+| impacted_without_evidence | low | An impact report lists a file that no claim or criterion covers. |
+
+## Security events (not findings)
+
+`untrusted_instruction_observed` (instruction-like text in inputs, ignored), `suspicious_test_behaviour`, `execution_blocked`, `command_refused`, `host_execution_accepted`, `repository_modified_during_execution`, `git_config_risky`, `git_filter_driver_refused`, `xml_doctype_rejected`, `diff_path_rejected`, `impact_path_rejected`, `ledger_inconsistent`, and skipped paths (`credential_or_env_file_skipped`, `symlink_or_reparse_point_not_followed`, `unsafe_path_rejected`).

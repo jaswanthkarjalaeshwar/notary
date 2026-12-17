@@ -1,0 +1,78 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validate SKILL.md
+        run: python tools/validate_skill.py
+      - name: Security lint
+        run: python tools/security_lint.py
+      - name: Standard library only and Python 3.10 syntax
+        run: python tools/check_stdlib_only.py
+      - name: Secret scan
+        run: python tools/scan_secrets.py
+      - name: Compile
+        run: python -m compileall -q skills/notary/scripts tools tests fixtures evals
+
+  test:
+    needs: lint-and-validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: "3.10"}
+          - {os: ubuntu-latest, python: "3.12"}
+          - {os: ubuntu-latest, python: "3.14"}
+          - {os: windows-latest, python: "3.13"}
+          - {os: macos-latest, python: "3.13"}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit, integration, security, scenario, mutation and standalone tests
+        run: python -m unittest discover -s tests -t . -v
+
+  package:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Build twice and compare hashes
+        run: |
+          python tools/package_skill.py --out dist/a.zip > a.txt
+          python tools/package_skill.py --out dist/b.zip > b.txt
+          test "$(cut -d' ' -f1 a.txt)" = "$(cut -d' ' -f1 b.txt)"
+      - name: Smoke test the extracted package
+        run: |
+          mkdir -p "/tmp/pkg test"
+          python -c "import zipfile; zipfile.ZipFile('dist/a.zip').extractall('/tmp/pkg test')"
+          python -I "/tmp/pkg test/notary/scripts/notary.py" capabilities
+          python -I "/tmp/pkg test/notary/scripts/notary.py" extract --summary README.md --format json > /dev/null
