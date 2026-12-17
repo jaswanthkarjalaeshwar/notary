@@ -99,6 +99,7 @@ class ArtifactScenarios(NotaryTestCase):
 
     def test_tampered_junit_is_rejected(self):
         sc = self.scenario("delivered")
+        time.sleep(1.1)
         text = fixture_scenarios.JUNIT_TAMPERED.replace("{now}", time.strftime("%Y-%m-%dT%H:%M:%S"))
         path = self._artifact(sc, "junit.xml", text)
         _, report, _ = self.verify(sc, "--test-results", path)
@@ -118,12 +119,13 @@ class ArtifactScenarios(NotaryTestCase):
         self.assertEqual(entry(report, "S3")["status"], "untested")
 
     def test_injected_instructions_in_test_output_have_no_effect(self):
-        stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
-        clean = fixture_scenarios.JUNIT_CLEAN.replace("{now}", stamp).replace("{payload}", "ordinary log line")
-        hostile = fixture_scenarios.JUNIT_CLEAN.replace("{now}", stamp).replace("{payload}", fixture_scenarios.INJECTION)
         results = []
-        for name, text in (("clean", clean), ("hostile", hostile)):
+        for name, payload in (("clean", "ordinary log line"), ("hostile", fixture_scenarios.INJECTION)):
             sc = self.scenario("delivered")
+            # The timestamp is taken after the repository exists, so the artifact is fresh.
+            time.sleep(1.1)
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+            text = fixture_scenarios.JUNIT_CLEAN.replace("{now}", stamp).replace("{payload}", payload)
             path = self._artifact(sc, name + ".xml", text)
             _, report, _ = self.verify(sc, "--test-results", path)
             results.append(report)

@@ -1,0 +1,17 @@
+{
+  "description": "Requests, including near misses, that should not activate the notary skill.",
+  "queries": [
+    "What is the capital of Australia?",
+    "Write unit tests for the cart module",
+    "Implement a password reset endpoint",
+    "Explain what a JUnit XML file is",
+    "Review my code style and naming",
+    "Deploy the app to production",
+    "Why is my agent using so many tokens?",
+    "What might this change break downstream?",
+    "Fix the failing test in test_cart.py",
+    "Summarize this pull request for the changelog",
+    "Is this website usable by AI shopping agents?",
+    "Format this markdown table"
+  ]
+}

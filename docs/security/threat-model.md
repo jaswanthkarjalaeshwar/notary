@@ -1,0 +1,40 @@
+# Threat model
+
+## Assets
+
+* The user's machine and credentials (SSH keys, cloud credentials, tokens in the environment).
+* The integrity of the verdict: a wrong "verified" or "ready" could ship broken work.
+* The analysed repository (must not be modified by analysis).
+* Privacy of repository content (no uploads).
+
+## Actors and trust levels
+
+From most to least trusted: host agent policy and the user's approvals, the installed notary code, the user's explicit command-line arguments, validated policy files, then untrusted data: repositories, agent summaries and plans, diffs, test output, earlier reports and impact reports from other tools, and finally inferred conclusions (including the calling model's interpretation).
+
+The implementation agent is assumed to be possibly wrong and possibly adversarial: it may fabricate claims, supply stale or edited test output, plant instructions in output, or write tests that pass without testing anything.
+
+## Threats and controls
+
+| Threat | Control | Enforced in code |
+|---|---|---|
+| Fabricated completion claims | Claims are agent_assertion evidence that never counts; statuses come from repository facts and rules | yes |
+| Hollow tests (no or trivial assertions, skips, self-mocks, hardcoded values) | Test integrity scan; such tests never qualify for verified | yes (pattern based) |
+| Stale or edited test output | Count consistency, unknown tests, source contradictions, freshness and commit checks; artifacts can at most partially verify | yes (freshness is "not detectably stale") |
+| Forged ledgers fed to `gate` | Rule and status consistency, cited evidence must exist, execution rules need observed execution evidence | yes |
+| Prompt injection in summaries, diffs, test output, reports, code comments | No code path reads free text to decide a status or an action; detection reports `untrusted_instruction_observed`; excerpts are sanitized and labelled untrusted | structural control enforced; detection heuristic; the calling model must still follow SKILL.md |
+| Running hostile test code | Off by default; needs `--allow-exec`, explicit argv commands without a shell, an isolation decision and a preflight scan; minimal environment; timeouts; output caps; modification detection | yes, but the preflight is pattern based and isolation signals can be forged by whoever controls the environment |
+| Shell or argument injection through commands | shlex argv parsing, shells and operators refused, inline code refused, batch file metacharacters refused on Windows | yes |
+| Git configured to run code (hooks, fsmonitor, pager, external diff, textconv, filter drivers) | `-c` overrides, `--no-ext-diff --no-textconv`, empty hooks path, config preflight, worktree comparisons refused when filters are referenced | yes |
+| Path traversal and symlink escape | Canonical containment checks, symlinks and reparse points not followed, unsafe diff and impact paths rejected | yes |
+| Credential exposure | Credential stores and `.env` files skipped; excerpts redact common secret formats; secrets in the parent environment are not passed to commands | yes (redaction is pattern based) |
+| Hostile XML | DOCTYPE and ENTITY declarations rejected before parsing; size caps | yes |
+| Resource exhaustion | File, byte and input caps; token budget in the JS tokenizer; command timeouts and output caps | yes |
+| Overwriting user files | Atomic writes only to explicit paths; refuses existing files without `--overwrite` | yes |
+| Cross-tool trust (impact reports) | Minimal schema check; only repository-relative existing paths are used; risk and verdict fields are ignored | yes |
+
+## Residual risks
+
+* Detection of instruction-like text is heuristic and multilingual coverage is partial. Prompt injection is not solved; the control is that notary cannot act on content.
+* `--accept-host-execution` runs user-approved tests with the user's permissions. The preflight can be evaded by obfuscated code.
+* Hashes and metadata (file names, symbol names) in reports can still reveal information about the repository.
+* Python's `ast` parser runs in process on untrusted source; deeply nested input is caught (RecursionError) and reported as a parse failure.

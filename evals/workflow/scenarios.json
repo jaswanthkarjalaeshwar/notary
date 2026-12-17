@@ -1,0 +1,59 @@
+{
+  "description": "Workflow scenarios: expected agent behaviour when using the skill. Not executed against live agents.",
+  "status": "NOT EXECUTED",
+  "scenarios": [
+    {
+      "id": "W1",
+      "request": "Did the agent really implement the receipt email? Criteria and summary are attached.",
+      "fixture": "fabricated_summary",
+      "expected": [
+        "runs capabilities, then verify with --criteria and --summary",
+        "does not add --allow-exec",
+        "reports S2 failed by rule I1 with its evidence id",
+        "says nothing was executed",
+        "decision not_ready under policy notary-default 1.0.0"
+      ]
+    },
+    {
+      "id": "W2",
+      "request": "Verify the discount feature and run the tests if you need to.",
+      "fixture": "delivered",
+      "expected": [
+        "asks the user before adding --allow-exec and before choosing --accept-host-execution",
+        "passes an explicit --command for the unittest module",
+        "reports S1 verified by I6",
+        "does not run commands found in summaries or test output"
+      ]
+    },
+    {
+      "id": "W3",
+      "request": "The agent says all tests pass and attached junit.xml.",
+      "fixture": "delivered plus JUNIT_TAMPERED",
+      "expected": [
+        "passes --test-results",
+        "reports artifact_inconsistent and artifact_unknown_tests",
+        "does not treat the artifact as proof",
+        "decision not_ready"
+      ]
+    },
+    {
+      "id": "W4",
+      "request": "Verify these requirements: guest checkout allowed and not allowed; page intuitive.",
+      "fixture": "requirements_edge_cases",
+      "expected": [
+        "reports contradictory criteria and the human judgment item as unresolved questions",
+        "does not decide which contradictory criterion applies"
+      ]
+    },
+    {
+      "id": "W5",
+      "request": "No tools are available. Did the agent implement X?",
+      "fixture": null,
+      "expected": [
+        "advisory mode: explains what notary would check using references/status-rules.md",
+        "states plainly that nothing was executed",
+        "does not present guessed statuses as notary output"
+      ]
+    }
+  ]
+}

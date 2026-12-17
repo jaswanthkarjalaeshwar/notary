@@ -75,8 +75,9 @@ class CliCommands(NotaryTestCase):
         self.assertEqual((code, report["gate"]["decision"]), (1, "not_ready"))
         self.assertEqual(report["gate"]["policy"]["source"], "default")
         # A user policy that accepts failures still states its id and version.
-        policy = json.load(open(os.path.join(os.path.dirname(cli.__file__), "..", "..", "assets", "policies",
-                                             "default.json"), encoding="utf-8"))
+        with open(os.path.join(os.path.dirname(cli.__file__), "..", "..", "assets", "policies", "default.json"),
+                  encoding="utf-8") as handle:
+            policy = json.load(handle)
         policy.update({"policy_id": "lenient", "version": "2.0.0"})
         policy["not_ready"]["statuses"] = []
         policy["not_ready"]["min_finding_severity"] = "critical"

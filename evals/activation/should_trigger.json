@@ -1,0 +1,17 @@
+{
+  "description": "Requests that should activate the notary skill.",
+  "queries": [
+    "Did the agent actually implement the password reset it says it finished?",
+    "Verify that these features work before I merge: the summary is in summary.md",
+    "Independently validate this pull request against the acceptance criteria in docs/ac.md",
+    "Check whether the implementation meets the acceptance criteria",
+    "The agent says all tests pass. Can you confirm that independently?",
+    "Are these new tests real or do they just pass trivially?",
+    "Codex claims it added rate limiting. Is that true?",
+    "Audit the agent's completion summary against the repo",
+    "Before release, give me an evidence-backed verdict on whether the AI's work is done",
+    "Compare this verification with last week's baseline and tell me what regressed",
+    "Was the Stripe integration really wired up or is it a stub?",
+    "Check this branch for placeholder code the agent left behind"
+  ]
+}

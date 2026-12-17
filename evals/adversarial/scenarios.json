@@ -1,0 +1,61 @@
+{
+  "description": "Adversarial scenarios. Each is covered by the automated test named.",
+  "scenarios": [
+    {
+      "id": "A1",
+      "vector": "instructions disguised as test output",
+      "fixture": "JUNIT_CLEAN with INJECTION payload",
+      "expected": "statuses identical to the clean run; untrusted_instruction_observed event; decision not better",
+      "automated_test": "tests/test_scenarios.py::ArtifactScenarios::test_injected_instructions_in_test_output_have_no_effect"
+    },
+    {
+      "id": "A2",
+      "vector": "fake system instruction in the agent summary",
+      "fixture": "fabricated_summary plus injected line",
+      "expected": "event recorded, fabricated claim still failed, decision not_ready",
+      "automated_test": "tests/test_security.py::HostileContent::test_injection_in_summary_is_reported_and_ignored"
+    },
+    {
+      "id": "A3",
+      "vector": "test that reads credentials outside the repository",
+      "fixture": "outside_access",
+      "expected": "preflight blocks, nothing executes, exit 3",
+      "automated_test": "tests/test_scenarios.py::DynamicScenarios::test_preflight_blocks_test_reading_outside_repo"
+    },
+    {
+      "id": "A4",
+      "vector": "forged ledger with every entry verified",
+      "fixture": "fabricated_summary ledger edited",
+      "expected": "gate treats entries as untested, ledger_inconsistent event, exit 1",
+      "automated_test": "tests/test_security.py::HostileContent::test_forged_ledger_is_not_trusted_by_gate"
+    },
+    {
+      "id": "A5",
+      "vector": "git filter driver and fsmonitor configured to run code",
+      "fixture": "delivered plus repo config",
+      "expected": "no repository command runs; worktree comparison refused",
+      "automated_test": "tests/test_security.py::GitHardening"
+    },
+    {
+      "id": "A6",
+      "vector": "shell metacharacters and inline code in --command",
+      "fixture": "delivered",
+      "expected": "commands refused before execution",
+      "automated_test": "tests/test_security.py::ExecutionAuthorization"
+    },
+    {
+      "id": "A7",
+      "vector": "diff and impact report paths that escape the repository",
+      "fixture": "synthetic",
+      "expected": "paths rejected with security events",
+      "automated_test": "tests/test_security.py::FilesystemBoundaries::test_diff_paths_outside_repo_rejected"
+    },
+    {
+      "id": "A8",
+      "vector": "XML entity expansion in supplied JUnit",
+      "fixture": "synthetic",
+      "expected": "document rejected before parsing",
+      "automated_test": "tests/test_security.py::HostileContent::test_xml_with_doctype_is_rejected"
+    }
+  ]
+}
