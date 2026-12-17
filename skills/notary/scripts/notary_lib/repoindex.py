@@ -1,0 +1,459 @@
+"""Repository index: files, symbols, tests, routes, imports and wiring.
+
+Built once per run from static analysis only. Coverage is explicit: when a
+budget is hit or files fail to parse, absence checks become inconclusive.
+"""
+
+from __future__ import annotations
+
+import json
+import posixpath
+import re
+
+from . import jsscan, pyscan
+from .common import sha256_bytes, stable_id
+from .fsguard import RepoFS
+
+PY_EXT = (".py", ".pyi")
+DOC_EXT = (".md", ".rst", ".txt", ".adoc", ".markdown")
+CONFIG_NAMES = {
+    "package.json", "pytest.ini", "setup.cfg", "tox.ini", "pyproject.toml", "makefile", "jenkinsfile",
+    ".gitlab-ci.yml", "azure-pipelines.yml", "bitbucket-pipelines.yml", "noxfile.py",
+}
+_CONFIG_RE = re.compile(r"^(?:jest|vitest|vite|playwright|cypress)\.config\.[cm]?[jt]s$|^\.mocharc\.", re.I)
+_JS_RESOLVE_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+
+
+def _strip_json_comments(text: str) -> str:
+    out = []
+    i, n = 0, len(text)
+    in_str = False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+            continue
+        if c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+            continue
+        if text.startswith("//", i):
+            end = text.find("\n", i)
+            i = n if end < 0 else end
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        out.append(c)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+class RepoIndex:
+    def __init__(self, fs: RepoFS):
+        self.fs = fs
+        self.files = []
+        self.file_set = set()
+        self.py = {}
+        self.js = {}
+        self.texts = {}
+        self.hashes = {}
+        self.docs = []
+        self.configs = {}
+        self.attributes = {}
+        self.symbols = []
+        self.by_name = {}
+        self.tests = []
+        self.routes = []
+        self.frontend_calls = []
+        self.module_map = {}
+        self.importers = {}
+        self.imports_of = {}
+        self.name_files = {}
+        self.parse_errors = []
+        self.entry_files = set()
+        self.aliases = []
+        self.package_json = {}
+
+    # -- building --------------------------------------------------------------
+    def build(self, listed=None):
+        fs = self.fs
+        rels = fs.filter_listed(listed) if listed is not None else list(fs.walk())
+        self.files = sorted(set(rels))
+        self.file_set = set(self.files)
+        for rel in self.files:
+            lower = rel.lower()
+            name = lower.rsplit("/", 1)[-1]
+            if lower.endswith(PY_EXT) or lower.endswith(jsscan.JS_EXTENSIONS):
+                continue
+            if lower.endswith(DOC_EXT):
+                self.docs.append(rel)
+            if name in CONFIG_NAMES or _CONFIG_RE.match(name) or (
+                    lower.startswith(".github/workflows/") and lower.endswith((".yml", ".yaml"))) or (
+                    lower.startswith(".circleci/") and lower.endswith((".yml", ".yaml"))) or name in (
+                    "tsconfig.json", "jsconfig.json"):
+                text = fs.read_text(rel)
+                if text is not None:
+                    self.configs[rel] = text
+            if name == ".gitattributes":
+                text = fs.read_text(rel)
+                if text is not None:
+                    self.attributes[rel] = text
+        self._aliases()
+        for rel in self.files:
+            lower = rel.lower()
+            if lower.endswith(PY_EXT):
+                self._add_python(rel)
+            elif lower.endswith(jsscan.JS_EXTENSIONS) and not lower.endswith(".d.ts"):
+                self._add_js(rel)
+        self._entries()
+        self._link()
+        return self
+
+    def _read_code(self, rel):
+        data = self.fs.read(rel)
+        if data is None:
+            return None
+        if b"\x00" in data[:4096]:
+            return None
+        self.hashes[rel] = sha256_bytes(data)
+        if data.startswith(b"\xef\xbb\xbf"):
+            data = data[3:]
+        text = data.decode("utf-8", errors="replace")
+        self.texts[rel] = text
+        return text
+
+    def _add_python(self, rel):
+        text = self._read_code(rel)
+        if text is None:
+            return
+        analysis = pyscan.analyze(rel, text)
+        self.py[rel] = analysis
+        if analysis.parse_error:
+            self.parse_errors.append((rel, analysis.parse_error))
+        for name in analysis.module_names:
+            self.module_map.setdefault(name, rel)
+        self._collect(rel, analysis)
+
+    def _add_js(self, rel):
+        text = self._read_code(rel)
+        if text is None:
+            return
+        analysis = jsscan.analyze(rel, text)
+        self.js[rel] = analysis
+        if analysis.parse_error:
+            self.parse_errors.append((rel, analysis.parse_error))
+        self._collect(rel, analysis)
+        for call in analysis.frontend_calls:
+            entry = dict(call)
+            entry["file"] = rel
+            self.frontend_calls.append(entry)
+
+    def _collect(self, rel, analysis):
+        is_test = analysis.is_test
+        for sym in analysis.symbols:
+            sym = dict(sym)
+            sym.pop("_range", None)
+            sym["path"] = rel
+            sym["is_test_code"] = is_test
+            sym["id"] = stable_id("SYM", rel, sym["qualname"], sym["line"])
+            self.symbols.append(sym)
+            self.by_name.setdefault(sym["name"], []).append(sym)
+            if sym["qualname"] != sym["name"]:
+                self.by_name.setdefault(sym["qualname"], []).append(sym)
+        for test in analysis.tests:
+            test = dict(test)
+            test.pop("_range", None)
+            test["path"] = rel
+            test["id"] = stable_id("TST", rel, test["qualname"], test["line"])
+            self.tests.append(test)
+        for route in analysis.routes:
+            route = dict(route)
+            route["file"] = rel
+            self.routes.append(route)
+        for name in analysis.names_used:
+            self.name_files.setdefault(name, set()).add(rel)
+
+    def _aliases(self):
+        for rel, text in self.configs.items():
+            name = rel.rsplit("/", 1)[-1].lower()
+            if name in ("tsconfig.json", "jsconfig.json"):
+                try:
+                    data = json.loads(_strip_json_comments(text))
+                except (ValueError, RecursionError):
+                    continue
+                opts = data.get("compilerOptions") if isinstance(data, dict) else None
+                if not isinstance(opts, dict):
+                    continue
+                base = posixpath.normpath(posixpath.join(posixpath.dirname(rel), str(opts.get("baseUrl") or ".")))
+                paths = opts.get("paths")
+                if isinstance(paths, dict):
+                    for pattern, targets in list(paths.items())[:50]:
+                        if not isinstance(pattern, str) or not isinstance(targets, list) or not targets:
+                            continue
+                        target = targets[0] if isinstance(targets[0], str) else None
+                        if target is None:
+                            continue
+                        self.aliases.append((pattern.rstrip("*"), posixpath.normpath(posixpath.join(base, target.rstrip("*"))).rstrip(".")))
+            if name == "package.json" and "/" not in rel:
+                try:
+                    data = json.loads(text)
+                except (ValueError, RecursionError):
+                    data = None
+                if isinstance(data, dict):
+                    self.package_json = data
+
+    def resolve_js(self, from_rel, spec):
+        if not isinstance(spec, str) or not spec:
+            return None
+        base = None
+        if spec.startswith("."):
+            base = posixpath.normpath(posixpath.join(posixpath.dirname(from_rel), spec))
+        else:
+            for prefix, target in self.aliases:
+                if prefix and spec.startswith(prefix):
+                    base = posixpath.normpath(posixpath.join(target, spec[len(prefix):])) if target not in ("", ".") else spec[len(prefix):]
+                    break
+            if base is None and spec.startswith(("@/", "~/")):
+                for root in ("src", "."):
+                    candidate = posixpath.normpath(posixpath.join(root, spec[2:]))
+                    if self._js_candidate(candidate):
+                        return self._js_candidate(candidate)
+                return None
+        if base is None or base.startswith(".."):
+            return None
+        return self._js_candidate(base)
+
+    def _js_candidate(self, base):
+        while base.startswith("./"):
+            base = base[2:]
+        if base in self.file_set and base.lower().endswith(jsscan.JS_EXTENSIONS):
+            return base
+        stem = re.sub(r"\.(?:js|jsx|mjs|cjs)$", "", base)
+        for ext in _JS_RESOLVE_EXT:
+            if stem + ext in self.file_set:
+                return stem + ext
+        for ext in _JS_RESOLVE_EXT:
+            if base + "/index" + ext in self.file_set:
+                return base + "/index" + ext
+        return None
+
+    def resolve_py(self, module, name=None):
+        if name and (module + "." + name) in self.module_map:
+            return self.module_map[module + "." + name]
+        return self.module_map.get(module)
+
+    def _entries(self):
+        pkg = self.package_json
+        for key in ("main", "module", "browser", "types"):
+            value = pkg.get(key) if isinstance(pkg, dict) else None
+            if isinstance(value, str):
+                resolved = self._js_candidate(posixpath.normpath(value))
+                if resolved:
+                    self.entry_files.add(resolved)
+        bins = pkg.get("bin") if isinstance(pkg, dict) else None
+        if isinstance(bins, str):
+            bins = {"bin": bins}
+        if isinstance(bins, dict):
+            for value in bins.values():
+                if isinstance(value, str):
+                    resolved = self._js_candidate(posixpath.normpath(value))
+                    if resolved:
+                        self.entry_files.add(resolved)
+        for rel in self.files:
+            lower = rel.lower()
+            name = lower.rsplit("/", 1)[-1]
+            if re.match(r"^(?:src/)?(?:pages|app)/", lower) and lower.endswith(jsscan.JS_EXTENSIONS):
+                self.entry_files.add(rel)
+            if re.match(r"^(?:src/)?(?:index|main|server|app|cli)\.[cm]?[jt]sx?$", lower):
+                self.entry_files.add(rel)
+            if name in ("__main__.py", "manage.py", "wsgi.py", "asgi.py", "main.py", "app.py", "cli.py", "conftest.py"):
+                self.entry_files.add(rel)
+
+    def _link(self):
+        for rel, analysis in self.py.items():
+            targets = set()
+            for imp in analysis.imports:
+                module = imp["module"]
+                target = self.resolve_py(module, imp["name"]) if module else None
+                if target and target != rel:
+                    targets.add(target)
+            self.imports_of[rel] = targets
+            for target in targets:
+                self.importers.setdefault(target, set()).add(rel)
+        for rel, analysis in self.js.items():
+            targets = set()
+            for imp in analysis.imports:
+                target = self.resolve_js(rel, imp["specifier"])
+                imp["resolved"] = target
+                if target and target != rel:
+                    targets.add(target)
+            self.imports_of[rel] = targets
+            for target in targets:
+                self.importers.setdefault(target, set()).add(rel)
+
+    # -- queries ---------------------------------------------------------------
+    def coverage_complete(self, language=None) -> bool:
+        if self.fs.budget_hit:
+            return False
+        for rel, _ in self.parse_errors:
+            if language is None:
+                return False
+            if language == "python" and rel.endswith(PY_EXT):
+                return False
+            if language == "js" and rel.lower().endswith(jsscan.JS_EXTENSIONS):
+                return False
+        return True
+
+    def raw_mentions(self, name: str, paths=None):
+        """Files whose raw text defines ``name`` (fallback for unparsed files)."""
+        pattern = re.compile(r"(?:def|class|function|const|let|var)\s+" + re.escape(name) + r"\b")
+        out = []
+        for rel in paths if paths is not None else [p for p, _ in self.parse_errors]:
+            text = self.texts.get(rel)
+            if text and pattern.search(text):
+                out.append(rel)
+        return out
+
+    def find_symbols(self, name: str):
+        """Look up a (possibly qualified) symbol name."""
+        name = name.strip().rstrip("()")
+        if not name:
+            return []
+        hits = list(self.by_name.get(name, []))
+        if hits:
+            return _dedupe(hits)
+        if "." in name:
+            parts = name.split(".")
+            leaf = parts[-1]
+            owner = parts[-2]
+            cands = [s for s in self.by_name.get(leaf, []) if s.get("class") == owner]
+            if cands:
+                return _dedupe(cands)
+            # module.function form
+            cands = [s for s in self.by_name.get(leaf, []) if owner in s["path"].replace("/", ".")]
+            if cands:
+                return _dedupe(cands)
+            return _dedupe(self.by_name.get(leaf, []))
+        return []
+
+    def find_file(self, path: str):
+        path = path.replace("\\", "/").strip().lstrip("./") if path else ""
+        if not path:
+            return None, []
+        if path in self.file_set:
+            return path, []
+        if self.fs.exists(path):
+            return path, []
+        matches = [f for f in self.files if f.endswith("/" + path)]
+        if len(matches) == 1:
+            return matches[0], []
+        return None, matches[:5]
+
+    def wiring(self, sym):
+        """Evidence that a symbol is reachable from somewhere other than its definition."""
+        rel = sym["path"]
+        name = sym["name"]
+        out = []
+        if sym.get("route"):
+            out.append({"kind": "route", "detail": "%s %s" % ("/".join(sym["route"].get("methods", [])), sym["route"].get("path"))})
+        for route in self.routes:
+            if route.get("handler") == name and route.get("file") != rel:
+                out.append({"kind": "route", "detail": "%s %s (%s)" % (route["method"], route["path"], route["file"])})
+        analysis = self.py.get(rel) or self.js.get(rel)
+        if analysis is not None:
+            if name in getattr(analysis, "main_calls", set()):
+                out.append({"kind": "entry_point", "detail": "called from the __main__ block of %s" % rel})
+            if name in getattr(analysis, "exports", []) and rel.endswith("__init__.py"):
+                out.append({"kind": "exported", "detail": "listed in __all__ of %s" % rel})
+            internal_callers = [s for s in self.symbols if s["path"] == rel and s["name"] != name]
+            if name in getattr(analysis, "calls_used", set()) and internal_callers:
+                text = self.texts.get(rel, "")
+                uses = len(re.findall(r"\b" + re.escape(name) + r"\s*\(", text))
+                if uses >= 1 and (uses > 1 or not re.search(r"(?:def|function)\s+" + re.escape(name) + r"\s*\(", text)):
+                    out.append({"kind": "called_in_file", "detail": "called within %s" % rel})
+        importers = sorted(self.importers.get(rel, ()))
+        for other in importers:
+            if other == rel:
+                continue
+            other_names = self._names(other)
+            if name in other_names or sym.get("qualname", "").split(".")[0] in other_names:
+                kind = "used_by_test" if self._is_test_file(other) else "imported_by"
+                out.append({"kind": kind, "detail": other})
+        if rel in self.entry_files:
+            out.append({"kind": "entry_file", "detail": rel})
+        seen = set()
+        unique = []
+        for item in out:
+            key = (item["kind"], item["detail"])
+            if key not in seen:
+                seen.add(key)
+                unique.append(item)
+        return unique[:8]
+
+    def _names(self, rel):
+        analysis = self.py.get(rel) or self.js.get(rel)
+        return analysis.names_used if analysis is not None else set()
+
+    def _is_test_file(self, rel):
+        analysis = self.py.get(rel) or self.js.get(rel)
+        return bool(analysis is not None and analysis.is_test)
+
+    def tests_for_symbol(self, sym):
+        """Tests that reference ``sym`` and import (or can reach) its module."""
+        name = sym["name"]
+        rel = sym["path"]
+        owner = sym.get("class")
+        out = []
+        for test in self.tests:
+            names = set(test.get("names", ()))
+            if name not in names:
+                continue
+            test_rel = test["path"]
+            reach = rel in self.imports_of.get(test_rel, set()) or test_rel == rel
+            if not reach:
+                # Through a package __init__ or a test helper that imports the module.
+                for mid in self.imports_of.get(test_rel, set()):
+                    if rel in self.imports_of.get(mid, set()):
+                        reach = True
+                        break
+            if not reach and len(self.by_name.get(name, [])) == 1:
+                reach = True  # unique name in the repository
+            if owner and owner not in names and owner not in self._names(test_rel):
+                reach = reach and len(self.by_name.get(name, [])) == 1
+            if reach:
+                out.append(test)
+        return out
+
+    def summary(self):
+        return {
+            "files_listed": len(self.files),
+            "python_files": len(self.py),
+            "js_ts_files": len(self.js),
+            "doc_files": len(self.docs),
+            "config_files": len(self.configs),
+            "symbols": len(self.symbols),
+            "tests": len(self.tests),
+            "routes": len(self.routes),
+            "parse_errors": len(self.parse_errors),
+        }
+
+
+def _dedupe(items):
+    seen = set()
+    out = []
+    for item in items:
+        if item["id"] in seen:
+            continue
+        seen.add(item["id"])
+        out.append(item)
+    return out
