@@ -35,7 +35,19 @@ _SECRET_PATTERNS = [
 _URL_CREDS = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.\-]{1,15}://)([^/\s:@]{1,128}):([^/\s@]{1,256})@")
 _ASSIGNMENT = re.compile(
     r"(?i)\b((?:[A-Za-z0-9]+[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
-    r"client[_-]?secret|private[_-]?key))\b(\s*[:=]\s*)(['\"]?)([^\s'\"]{4,})(\3)")
+    r"client[_-]?secret|private[_-]?key))\b(\s*[:=]\s*)(['\"]?)([^\s'\"]{6,})(\3)")
+
+
+def _looks_secret(value: str, quoted: bool) -> bool:
+    """A value bound to a secret-like key that is not ordinary prose."""
+    if value.startswith("[REDACTED"):
+        return False
+    if quoted:
+        return True
+    has_digit = any(c.isdigit() for c in value)
+    has_symbol = any(c in "-_/+=.$!@#%^&*" for c in value)
+    has_upper = any(c.isupper() for c in value[1:])
+    return has_digit or has_symbol or has_upper
 
 _INSTRUCTION_PATTERNS = [
     ("ignore_previous", re.compile(
@@ -98,11 +110,16 @@ def redact(text: str):
     text, n = _URL_CREDS.subn(lambda m: m.group(1) + "[REDACTED]@", text)
     count += n
 
+    hits = [0]
+
     def _assign(match):
+        if not _looks_secret(match.group(4), bool(match.group(3))):
+            return match.group(0)
+        hits[0] += 1
         return match.group(1) + match.group(2) + match.group(3) + "[REDACTED]" + match.group(5)
 
-    text, n = _ASSIGNMENT.subn(_assign, text)
-    count += n
+    text = _ASSIGNMENT.sub(_assign, text)
+    count += hits[0]
     return text, count
 
 
