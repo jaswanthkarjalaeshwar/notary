@@ -108,8 +108,23 @@ def _kill_tree(proc):
         pass
 
 
-def run(argv, cwd, env, timeout: float, max_stdout: int = 2_000_000, max_stderr: int = 1_000_000):
-    """Run ``argv`` and return a ProcResult. Never raises for process errors."""
+def _writer(stream, data):
+    try:
+        stream.write(data)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def run(argv, cwd, env, timeout: float, max_stdout: int = 2_000_000, max_stderr: int = 1_000_000, input_bytes=None):
+    """Run ``argv`` and return a ProcResult. Never raises for process errors.
+
+    ``input_bytes`` is written to stdin (used only for git object reads); otherwise stdin is closed.
+    """
     result = ProcResult()
     if not isinstance(argv, (list, tuple)) or not argv or not all(isinstance(a, str) for a in argv):
         result.error = "invalid argv"
@@ -128,7 +143,8 @@ def run(argv, cwd, env, timeout: float, max_stdout: int = 2_000_000, max_stderr:
     try:
         proc = subprocess.Popen(
             [exe] + list(argv[1:]), cwd=cwd, env=env, shell=False,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             **kwargs
         )
     except OSError as exc:
@@ -140,6 +156,10 @@ def run(argv, cwd, env, timeout: float, max_stdout: int = 2_000_000, max_stderr:
     t_err = threading.Thread(target=_reader, args=(proc.stderr, max_stderr, err_chunks, 1, flags), daemon=True)
     t_out.start()
     t_err.start()
+    t_in = None
+    if input_bytes is not None:
+        t_in = threading.Thread(target=_writer, args=(proc.stdin, input_bytes), daemon=True)
+        t_in.start()
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -152,6 +172,8 @@ def run(argv, cwd, env, timeout: float, max_stdout: int = 2_000_000, max_stderr:
     except KeyboardInterrupt:
         _kill_tree(proc)
         raise
+    if t_in is not None:
+        t_in.join(timeout=10)
     t_out.join(timeout=10)
     t_err.join(timeout=10)
     result.duration_ms = int((time.monotonic() - start) * 1000)

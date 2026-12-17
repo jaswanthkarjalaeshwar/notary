@@ -1,25 +1,31 @@
 """Hardened, read-only git access.
 
-Every invocation uses ``--no-pager`` and ``-c`` overrides that disable
+No git command that notary runs reads working-tree content. Comparisons with
+the working tree are computed in Python (wtdiff.py) from index and tree
+listings, raw blobs read with ``git cat-file --batch`` (no ``--filters``,
+no ``--textconv``) and files read through the filesystem guard. That way a
+repository-configured filter driver, whatever its name, attributes source
+or include chain, has no code path through which it can run.
+
+Every invocation also uses ``--no-pager`` and ``-c`` overrides that disable
 fsmonitor, hooks, the untracked cache, external diff drivers and network
-protocols; diff-like commands add ``--no-ext-diff --no-textconv``. The
-environment is minimal. Repository configuration is read first (reading
-config executes nothing) and risky keys are reported. If a filter driver is
-configured and referenced from .gitattributes, worktree comparisons (which
-could run the filter) are refused unless the user passes --trust-repo-config.
+protocols, with a minimal environment. Configuration is read first (reading
+config executes nothing) and risky keys are reported.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
 import tempfile
 
 from . import proc
-from .common import UsageError, sha256_bytes
+from .common import UsageError
 
 REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/@{}~^-]{0,199}$")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 _RISKY_KEYS = [
     (re.compile(r"^core\.fsmonitor$"), "neutralized"),
@@ -28,7 +34,8 @@ _RISKY_KEYS = [
     (re.compile(r"^pager\..+$"), "neutralized"),
     (re.compile(r"^diff\.external$"), "neutralized"),
     (re.compile(r"^diff\..+\.(?:textconv|command)$"), "neutralized"),
-    (re.compile(r"^filter\..+\.(?:clean|smudge|process)$"), "filter_driver"),
+    (re.compile(r"^filter\..+\.(?:clean|smudge|process)$"), "not_invoked"),
+    (re.compile(r"^core\.attributesfile$"), "noted"),
     (re.compile(r"^core\.editor$"), "not_invoked"),
     (re.compile(r"^sequence\.editor$"), "not_invoked"),
     (re.compile(r"^core\.sshcommand$"), "not_invoked"),
@@ -57,8 +64,23 @@ def validate_ref(ref: str) -> str:
     return ref
 
 
+def blob_id(data: bytes, hex_len: int) -> str:
+    """git's object id for a blob with this content (SHA-1 or SHA-256 repositories)."""
+    digest = hashlib.sha256 if hex_len == 64 else hashlib.sha1
+    return digest(b"blob %d\x00" % len(data) + data).hexdigest()
+
+
+def _normalize_key(key: str) -> str:
+    """Lower-case section and variable names; keep the case-sensitive subsection."""
+    if key.count(".") >= 2:
+        section, rest = key.split(".", 1)
+        subsection, _, variable = rest.rpartition(".")
+        return "%s.%s.%s" % (section.lower(), subsection, variable.lower())
+    return key.lower()
+
+
 class Git:
-    def __init__(self, root: str, timeout: float = 60.0):
+    def __init__(self, root: str, timeout: float = 120.0):
         self.root = root
         self.timeout = timeout
         self._hooks = tempfile.mkdtemp(prefix="notary-empty-hooks-")
@@ -89,6 +111,7 @@ class Git:
             "GIT_OPTIONAL_LOCKS": "0",
             "GIT_TERMINAL_PROMPT": "0",
             "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_PAGER": "cat",
             "PAGER": "cat",
             "LC_ALL": "C",
@@ -98,14 +121,13 @@ class Git:
             env.pop(key, None)
         return env
 
-    def run(self, args, max_stdout: int = 50_000_000):
+    def run(self, args, max_stdout: int = 50_000_000, input_bytes=None):
         self.calls += 1
-        res = proc.run(self._argv(args), cwd=self.root, env=self._env(), timeout=self.timeout,
-                       max_stdout=max_stdout, max_stderr=200_000)
-        return res
+        return proc.run(self._argv(args), cwd=self.root, env=self._env(), timeout=self.timeout,
+                        max_stdout=max_stdout, max_stderr=200_000, input_bytes=input_bytes)
 
-    def ok(self, args, max_stdout: int = 50_000_000):
-        res = self.run(args, max_stdout=max_stdout)
+    def ok(self, args, max_stdout: int = 50_000_000, input_bytes=None):
+        res = self.run(args, max_stdout=max_stdout, input_bytes=input_bytes)
         if res.error or res.timed_out or res.returncode != 0:
             return None
         return res.stdout
@@ -123,24 +145,25 @@ class Git:
         out = self.ok(["rev-parse", "--verify", "--quiet", "HEAD"])
         return out.decode("ascii", "replace").strip() if out else None
 
+    def is_shallow(self) -> bool:
+        out = self.ok(["rev-parse", "--is-shallow-repository"])
+        return bool(out) and out.strip() == b"true"
+
     def resolve_commit(self, ref: str):
         validate_ref(ref)
         out = self.ok(["rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}"])
         if not out:
-            raise UsageError("git revision not found: %s" % ref)
+            hint = "check the name with git log"
+            if self.is_shallow():
+                hint = "this repository is a shallow clone; fetch more history (git fetch --deepen or --unshallow)"
+            raise UsageError("git revision not found: %s" % ref, hint)
         sha = out.decode("ascii", "replace").strip()
-        if not re.match(r"^[0-9a-f]{40,64}$", sha):
+        if not _SHA_RE.match(sha):
             raise UsageError("could not resolve git revision: %s" % ref)
         return sha
 
-    def commit_time(self, sha: str):
-        out = self.ok(["log", "-1", "--no-ext-diff", "--no-textconv", "--format=%ct", sha, "--"])
-        try:
-            return float(out.decode().strip()) if out else None
-        except ValueError:
-            return None
-
     def ls_files(self):
+        """Tracked plus untracked-not-ignored files, relative to the analysed root. Reads no file content."""
         out = self.ok(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
         if out is None:
             return None
@@ -152,6 +175,97 @@ class Git:
         if out is None:
             return None
         return sorted(n.decode("utf-8", "replace") for n in out.split(b"\x00") if n)
+
+    def tree_entries(self, rev: str):
+        """{path: blob_sha} for regular files at a commit, relative to the analysed root."""
+        out = self.ok(["ls-tree", "-r", "-z", "--end-of-options", rev, "--", "."])
+        entries = {}
+        if out is None:
+            return entries
+        for raw in out.split(b"\x00"):
+            if not raw:
+                continue
+            meta, _, path = raw.partition(b"\t")
+            parts = meta.split()
+            if len(parts) < 3 or parts[1] != b"blob" or parts[0] == b"120000":
+                continue
+            entries[path.decode("utf-8", "replace")] = parts[2].decode("ascii")
+        return entries
+
+    def index_entries(self):
+        """{path: blob_sha} for stage-0 regular files in the index."""
+        out = self.ok(["ls-files", "-s", "-z"])
+        entries = {}
+        if out is None:
+            return entries
+        for raw in out.split(b"\x00"):
+            if not raw:
+                continue
+            meta, _, path = raw.partition(b"\t")
+            parts = meta.split()
+            if len(parts) < 3 or parts[0] in (b"120000", b"160000") or parts[2] != b"0":
+                continue
+            entries[path.decode("utf-8", "replace")] = parts[1].decode("ascii")
+        return entries
+
+    def index_flags(self):
+        """{path: {"skip_worktree", "assume_unchanged"}} from ``git ls-files -v -z`` (index only)."""
+        out = self.ok(["ls-files", "-v", "-z"])
+        flags = {}
+        if out is None:
+            return flags
+        for raw in out.split(b"\x00"):
+            if len(raw) < 3 or raw[1:2] != b" ":
+                continue
+            tag = chr(raw[0])
+            flags[raw[2:].decode("utf-8", "replace")] = {"skip_worktree": tag in "Ss",
+                                                         "assume_unchanged": tag.islower()}
+        return flags
+
+    def read_objects(self, shas, max_each: int, max_total: int):
+        """Raw blob bytes via ``cat-file --batch``. Returns {sha: bytes or None (missing or too large)}."""
+        result = {}
+        names = sorted({s for s in shas if _SHA_RE.match(s or "")})
+        if not names:
+            return result
+        check = self.ok(["cat-file", "--batch-check"], input_bytes=("\n".join(names) + "\n").encode("ascii"))
+        sizes = {}
+        if check is not None:
+            for name, line in zip(names, check.decode("ascii", "replace").split("\n")):
+                parts = line.split()
+                if len(parts) == 3 and parts[1] == "blob" and parts[2].isdigit():
+                    sizes[name] = int(parts[2])
+        wanted, total = [], 0
+        for name in names:
+            size = sizes.get(name)
+            if size is None or size > max_each or total + size > max_total:
+                result[name] = None
+                continue
+            total += size
+            wanted.append(name)
+        if not wanted:
+            return result
+        data = self.ok(["cat-file", "--batch"], max_stdout=total + 128 * len(wanted) + 4096,
+                       input_bytes=("\n".join(wanted) + "\n").encode("ascii"))
+        if data is None:
+            for name in wanted:
+                result[name] = None
+            return result
+        pos = 0
+        for name in wanted:
+            nl = data.find(b"\n", pos)
+            if nl < 0:
+                result[name] = None
+                continue
+            header = data[pos:nl].split()
+            pos = nl + 1
+            if len(header) != 3 or header[1] != b"blob":
+                result[name] = None
+                continue
+            size = int(header[2])
+            result[name] = data[pos:pos + size]
+            pos += size + 1
+        return result
 
     # -- config preflight -------------------------------------------------------
     def config_entries(self):
@@ -166,7 +280,7 @@ class Git:
             kv = parts[i + 1].decode("utf-8", "replace")
             i += 2
             key, _, value = kv.partition("\n")
-            entries.append((origin, key.strip().lower(), value))
+            entries.append((origin, _normalize_key(key.strip()), value))
         return entries
 
     def _origin_is_repo(self, origin: str, git_dir) -> bool:
@@ -182,69 +296,23 @@ class Git:
             roots.append(os.path.normcase(os.path.realpath(git_dir)))
         return any(real == r or real.startswith(r.rstrip("\\/") + os.sep) for r in roots)
 
-    def preflight(self, attributes_texts):
-        """Inspect configuration. Returns dict with risky keys and filter state."""
+    def preflight(self):
+        """Report risky configuration. Nothing here decides whether git may read the worktree:
+        notary never lets it. Filter drivers are listed so the report can say they were not run."""
         git_dir = self.git_dir()
         risky = []
         filter_names = set()
         for origin, key, value in self.config_entries():
             for pattern, action in _RISKY_KEYS:
-                if not pattern.match(key):
+                if not pattern.match(key.lower()):
                     continue
-                if action == "filter_driver":
+                is_filter = key.lower().startswith("filter.")
+                if is_filter:
                     filter_names.add(key.split(".")[1] if key.count(".") >= 2 else key)
                 repo_origin = self._origin_is_repo(origin, git_dir)
-                if repo_origin or action == "filter_driver":
-                    risky.append({
-                        "key": key,
-                        "origin": "repository" if repo_origin else "user_or_global",
-                        "action": action,
-                    })
+                if repo_origin or is_filter:
+                    risky.append({"key": key, "origin": "repository" if repo_origin else "user_or_global",
+                                  "action": action})
                 break
-        referenced = set()
-        for text in attributes_texts:
-            for name in filter_names:
-                if re.search(r"(?:^|\s)filter=" + re.escape(name) + r"(?:\s|$)", text, re.M):
-                    referenced.add(name)
-        return {
-            "risky_keys": sorted(risky, key=lambda r: (r["key"], r["origin"])),
-            "filter_drivers": sorted(filter_names),
-            "filters_referenced": sorted(referenced),
-            "git_dir": git_dir,
-        }
-
-    # -- fingerprint and diffs -------------------------------------------------------
-    def fingerprint(self, allow_worktree: bool):
-        head = self.head()
-        fp = {
-            "kind": "git",
-            "head": head,
-            "dirty": None,
-            "tracked_diff_sha256": None,
-            "untracked_list_sha256": None,
-            "untracked_count": None,
-            "worktree_inspected": bool(allow_worktree),
-        }
-        untracked = self.untracked()
-        if untracked is not None:
-            fp["untracked_count"] = len(untracked)
-            fp["untracked_list_sha256"] = sha256_bytes("\n".join(untracked).encode("utf-8"))
-        if allow_worktree:
-            if head:
-                diff = self.ok(["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--binary", "HEAD", "--"])
-            else:
-                diff = self.ok(["ls-files", "-s"])
-            if diff is not None:
-                fp["tracked_diff_sha256"] = sha256_bytes(diff)
-                fp["dirty"] = bool(diff.strip()) or bool(untracked)
-        return fp
-
-    def diff(self, base_sha: str, head_sha=None):
-        args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "--unified=3", base_sha]
-        if head_sha:
-            args.append(head_sha)
-        args.append("--")
-        out = self.ok(args)
-        if out is None:
-            raise UsageError("git diff failed for %s" % base_sha)
-        return out.decode("utf-8", "replace")
+        return {"risky_keys": sorted(risky, key=lambda r: (r["key"], r["origin"])),
+                "filter_drivers": sorted(filter_names), "git_dir": git_dir}

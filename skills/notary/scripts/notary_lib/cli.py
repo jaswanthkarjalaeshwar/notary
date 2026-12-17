@@ -30,8 +30,6 @@ def _common(p):
 def _repo(p):
     p.add_argument("--repo", required=True, help="repository or project directory to analyse")
     p.add_argument("--allow-broad-root", action="store_true", help="allow a home directory or filesystem root as --repo")
-    p.add_argument("--trust-repo-config", action="store_true",
-                   help="allow worktree comparisons even when git filter drivers are configured")
     p.add_argument("--max-files", type=int, default=20000)
     p.add_argument("--max-file-bytes", type=int, default=2 * MB)
     p.add_argument("--max-total-bytes", type=int, default=200 * MB)

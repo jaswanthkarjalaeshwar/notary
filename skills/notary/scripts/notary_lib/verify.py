@@ -6,7 +6,7 @@ import json
 import os
 import time
 
-from . import artifacts, diffparse, dynamic, extract, gate, gitio, regress, scans
+from . import artifacts, diffparse, dynamic, extract, gate, gitio, regress, scans, wtdiff
 from .common import (EXIT_BLOCKED, EXIT_OK, InputError, UsageError, decode_text, read_input_file, sha256_bytes,
                      stable_id)
 from .evidence import EvidenceStore, FindingStore
@@ -30,7 +30,6 @@ class Workspace:
         self.fs = RepoFS(self.root, args.max_file_bytes, args.max_total_bytes, args.max_files)
         self.git = None
         self.is_git = False
-        self.worktree_allowed = True
         self.fingerprint = None
         self.preflight = None
         self._diff_finding = None
@@ -50,42 +49,38 @@ class Workspace:
         listed = None
         if self.is_git:
             listed = self.git.ls_files()
-        index = RepoIndex(self.fs)
-        if listed is not None:
-            attributes = []
-            for rel in listed:
-                if rel.rsplit("/", 1)[-1] == ".gitattributes":
-                    text = self.fs.read_text(rel)
-                    if text:
-                        attributes.append(text)
-            git_dir = self.git.git_dir()
-            if git_dir:
-                info = os.path.join(git_dir, "info", "attributes")
-                try:
-                    with open(info, encoding="utf-8", errors="replace") as handle:
-                        attributes.append(handle.read(200000))
-                except OSError:
-                    pass
-            self.preflight = self.git.preflight(attributes)
+            self.preflight = self.git.preflight()
             for risky in self.preflight["risky_keys"]:
                 self.report.security_event("git_config_risky", "git config %s (%s origin)" % (risky["key"], risky["origin"]),
                                            risky["action"], key=(risky["key"], risky["origin"]))
-            if self.preflight["filters_referenced"] and not self.args.trust_repo_config:
-                self.worktree_allowed = False
-                self.report.security_event(
-                    "git_filter_driver_refused",
-                    "filter driver(s) %s are configured and referenced by .gitattributes" % ", ".join(self.preflight["filters_referenced"]),
-                    "refused_worktree_comparison", key="filters")
-                self.report.limitations.append("Worktree comparisons were refused because git filter drivers could run; "
-                                               "pass --trust-repo-config to allow them, or use --base with --head.")
-        index.build(listed)
-        self.fingerprint = self.git.fingerprint(self.worktree_allowed) if self.is_git else {
-            "kind": "directory", "head": None, "dirty": None, "tracked_diff_sha256": None,
-            "untracked_list_sha256": None, "untracked_count": None, "worktree_inspected": True}
+            if self.preflight["filter_drivers"]:
+                self.report.note("git filter drivers are configured (%s). notary never runs git on working-tree "
+                                 "content, so they were not run; changed files were compared as stored bytes."
+                                 % ", ".join(self.preflight["filter_drivers"][:5]))
+        index = RepoIndex(self.fs)
+        index.build(listed, tracked=listed is not None)
+        if self.is_git:
+            self.fingerprint, info = wtdiff.fingerprint(self.git, self.fs, self.git.untracked() or [],
+                                                        self.args.max_file_bytes, self.args.max_total_bytes)
+            self._note_compare(info)
+        else:
+            self.fingerprint = {"kind": "directory", "head": None, "dirty": None, "tracked_diff_sha256": None,
+                                "untracked_list_sha256": None, "untracked_count": None, "worktree_inspected": True}
         content = sha256_bytes("\n".join("%s:%s" % (p, index.hashes[p]) for p in sorted(index.hashes)).encode("utf-8"))
         self.fingerprint["content_sha256"] = content
         self._coverage(index)
         return index
+
+    def _note_compare(self, info):
+        if info.get("not_compared"):
+            self.report.note("%d tracked file(s) could not be compared with git's copy (too large or unreadable)."
+                             % len(info["not_compared"]))
+        if info.get("eol_only"):
+            self.report.note("%d file(s) differ from git's copy only in line endings and were treated as unchanged."
+                             % info["eol_only"])
+        if info.get("skip_worktree"):
+            self.report.note("%d skip-worktree entr(y/ies) were not compared with the working tree, as in git."
+                             % info["skip_worktree"])
 
     def _coverage(self, index):
         report = self.report
@@ -136,21 +131,13 @@ class Workspace:
                 raise UsageError("--base needs a git repository")
             base = self.git.resolve_commit(args.base)
             head = self.git.resolve_commit(args.head) if getattr(args, "head", None) else None
-            if head is None and not self.worktree_allowed:
-                report.degrade("partial", "the worktree diff was refused because git filter drivers are configured")
-                return None, info
-            text = self.git.diff(base, head)
-            parsed = diffparse.parse(text)
-            if head is None:
-                for rel in self.git.untracked() or []:
-                    safe = safe_rel(rel)
-                    if safe and safe not in parsed.files:
-                        content = self.fs.read_text(safe)
-                        if content is not None:
-                            parsed.files[safe] = diffparse.synthesize_added(safe, content)
-            info.update({"source": "git diff %s..%s" % (args.base, args.head or "worktree"), "provenance": "observed",
-                         "consistent": True, "base": base, "head": head})
-            self._reject_paths(parsed)
+            base_entries = self.git.tree_entries(base)
+            head_entries = self.git.tree_entries(head) if head else None
+            parsed, cinfo = wtdiff.compare(self.git, self.fs, base_entries, head_entries,
+                                           args.max_file_bytes, args.max_total_bytes)
+            self._note_compare(cinfo)
+            info.update({"source": "%s..%s" % (args.base, args.head or "working tree"), "provenance": "observed",
+                         "consistent": True, "base": base, "head": head, "base_paths": sorted(base_entries)})
             return parsed, info
         return None, info
 
@@ -485,7 +472,7 @@ def _run_verify(args, ctx, report, ws):
         report.note("An input mentions the command %r; agent-referenced commands are data and were not executed." % cmd[:80])
     scope = {"repository": os.path.basename(ws.root) or ws.root, "repository_kind": "git" if ws.is_git else "directory",
              "diff": diff_info.get("source"), "diff_provenance": diff_info.get("provenance"),
-             "worktree_inspected": ws.worktree_allowed, "network": "none"}
+             "worktree_inspected": True, "network": "none"}
     summary = {"entries": len(entries), "by_status": by_status,
                "by_source": {s: sum(1 for e in entries if e["source"] == s) for s in ("criteria", "agent_summary", "plan")},
                "findings_by_severity": severity, "gate_decision": decision["decision"],

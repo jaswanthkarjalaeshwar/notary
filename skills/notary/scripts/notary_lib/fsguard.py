@@ -6,16 +6,20 @@ repo-relative with forward slashes.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import stat
 import sys
 
 from .common import UsageError
 
+# Directories skipped when walking a plain (non-git) directory: version control data, installed
+# dependencies and caches. Build output folders are not skipped because they can hold source.
+# Files that git tracks are never skipped by directory name.
 SKIP_DIRS = {
     ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".tox", ".nox",
-    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".next", ".nuxt", ".turbo", ".cache",
-    "dist", "build", "coverage", ".idea", ".gradle", "target", "bower_components",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".turbo", ".cache", "bower_components",
 }
 CREDENTIAL_DIRS = {".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker", ".gcloud", ".password-store"}
 CREDENTIAL_FILES = {
@@ -119,6 +123,8 @@ class RepoFS:
         self.skipped = []  # (path, reason)
         self.budget_hit = False
         self.security_skips = []  # (path, reason)
+        self.size_skipped = []  # repo-relative paths skipped for size, binary content or read errors
+        self._cache = {}
 
     # -- listing -----------------------------------------------------------
     def walk(self):
@@ -166,7 +172,8 @@ class RepoFS:
                 stack.append(sub)
 
     def filter_listed(self, rels):
-        """Filter a path list (for example from git ls-files) with the same rules."""
+        """Filter a git-listed path list. Only unsafe paths and credential locations are dropped:
+        tracked files are never skipped because of their directory name."""
         out = []
         for raw in rels:
             rel = safe_rel(raw)
@@ -174,8 +181,6 @@ class RepoFS:
                 self.security_skips.append((str(raw)[:200], "unsafe_path_rejected"))
                 continue
             parts = rel.split("/")
-            if any(p.lower() in SKIP_DIRS for p in parts[:-1]):
-                continue
             if any(p.lower() in CREDENTIAL_DIRS for p in parts[:-1]):
                 self.security_skips.append((rel, "credential_directory_skipped"))
                 continue
@@ -220,8 +225,96 @@ class RepoFS:
         except OSError:
             return None
 
+    def _safe_open(self, rel: str):
+        """Open a repository file read-only after the same checks as ``read``. Returns (fd, lstat, reason)."""
+        rel_ok = safe_rel(rel)
+        if rel_ok is None:
+            return None, None, "unsafe_path"
+        if is_secret_path(rel_ok):
+            return None, None, "credential_or_env_file"
+        path = os.path.join(self.root, *rel_ok.split("/"))
+        try:
+            lst = os.lstat(path)
+        except OSError:
+            return None, None, "missing"
+        if stat.S_ISLNK(lst.st_mode) or _is_reparse(lst) or not stat.S_ISREG(lst.st_mode):
+            return None, lst, "not_a_regular_file"
+        if not is_within(self.root, path):
+            return None, lst, "path_outside_root"
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            return None, lst, "open_failed"
+        fst = os.fstat(fd)
+        if (lst.st_ino and fst.st_ino and lst.st_ino != fst.st_ino) or (lst.st_dev and fst.st_dev and lst.st_dev != fst.st_dev):
+            os.close(fd)
+            return None, lst, "file_changed_between_check_and_open"
+        return fd, lst, None
+
+    def is_regular(self, rel: str) -> bool:
+        rel_ok = safe_rel(rel)
+        if rel_ok is None:
+            return False
+        try:
+            lst = os.lstat(os.path.join(self.root, *rel_ok.split("/")))
+        except OSError:
+            return False
+        return stat.S_ISREG(lst.st_mode) and not stat.S_ISLNK(lst.st_mode) and not _is_reparse(lst)
+
+    def blob_hash(self, rel: str, hex_len: int, max_bytes: int = 1024 * 1024 * 1024):
+        """git blob id of a file, streamed (no budget charge, nothing kept in memory). Returns (hex, reason)."""
+        fd, lst, why = self._safe_open(rel)
+        if fd is None:
+            return None, why
+        try:
+            size = os.fstat(fd).st_size
+            if size > max_bytes:
+                return None, "too_large_to_hash"
+            digest = hashlib.sha256() if hex_len == 64 else hashlib.sha1()
+            digest.update(b"blob %d\x00" % size)
+            remaining = size
+            while remaining > 0:
+                chunk = os.read(fd, min(1 << 20, remaining))
+                if not chunk:
+                    break
+                digest.update(chunk)
+                remaining -= len(chunk)
+            if remaining:
+                return None, "file_changed_while_hashing"
+            return digest.hexdigest(), None
+        finally:
+            os.close(fd)
+
+    def contains_identifier(self, rel: str, name: str, max_bytes: int = 256 * 1024 * 1024):
+        """Streaming search for a definition of ``name`` (used when a file was too large to index).
+
+        Returns True, False, or None when the file could not be read at all.
+        """
+        fd, lst, why = self._safe_open(rel)
+        if fd is None:
+            return None
+        pattern = re.compile(rb"(?:def|class|function|const|let|var)\s+" + re.escape(name.encode("utf-8")) + rb"\b")
+        tail = b""
+        read = 0
+        try:
+            while read < max_bytes:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    return False
+                read += len(chunk)
+                window = tail + chunk
+                if pattern.search(window):
+                    return True
+                tail = window[-512:]
+            return None
+        finally:
+            os.close(fd)
+
     def read(self, rel: str):
         """Return file bytes or None (reason recorded in ``skipped``)."""
+        if rel in self._cache:
+            return self._cache[rel]
         rel_ok = safe_rel(rel)
         if rel_ok is None:
             self.security_skips.append((str(rel)[:200], "unsafe_path_rejected"))
@@ -247,10 +340,12 @@ class RepoFS:
             return None
         if lst.st_size > self.max_file_bytes:
             self.skipped.append((rel, "exceeds max_file_bytes (%d)" % lst.st_size))
+            self.size_skipped.append(rel)
             return None
         if self.bytes_read + lst.st_size > self.max_total_bytes:
             self.budget_hit = True
             self.skipped.append((rel, "max_total_bytes budget reached"))
+            self.size_skipped.append(rel)
             return None
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -281,6 +376,7 @@ class RepoFS:
             return None
         self.bytes_read += len(data)
         self.files_read += 1
+        self._cache[rel] = data
         return data
 
     def read_text(self, rel: str):

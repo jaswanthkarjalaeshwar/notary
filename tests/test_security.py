@@ -154,19 +154,49 @@ class ExecutionAuthorization(NotaryTestCase):
 
 @unittest.skipUnless(HAVE_GIT, "git is required")
 class GitHardening(NotaryTestCase):
-    def test_filter_driver_blocks_worktree_comparison(self):
+    def _filter_variant(self, variant):
+        """Configure a filter driver that writes a marker file if git ever runs it."""
         sc = self.scenario("delivered")
         repo = sc["repo"]
-        marker = os.path.join(self.tmp, "filter-ran.txt")
-        self.write(".gitattributes", "*.py filter=evil\n", base=repo)
-        fixture_build.git(repo, "config", "filter.evil.clean",
-                          "python -c \"open(r'%s','w').write('ran')\"" % marker.replace("\\", "/"))
-        _, report, _ = self.verify(sc, "--base", "HEAD")
-        self.assertIn("git_filter_driver_refused", event_kinds(report))
-        self.assertIn("git_config_risky", event_kinds(report))
-        self.assertFalse(os.path.exists(marker), "a git filter driver ran during analysis")
-        self.assertIsNone(report["repo_fingerprint"]["dirty"])
-        self.assertIsNone(report["scope"]["diff"])
+        marker = os.path.join(self.tmp, "filter-ran-%s.txt" % variant)
+        command = "python -c \"open(r'%s','a').write('ran')\"" % marker.replace("\\", "/")
+        name = "EVIL" if variant == "upper_case_name" else "evil"
+        if variant == "include_path":
+            included = self.write("included.gitconfig", "[filter \"evil\"]\n\tclean = %s\n" % command.replace("\\", "\\\\"))
+            fixture_build.git(repo, "config", "include.path", included.replace("\\", "/"))
+        else:
+            fixture_build.git(repo, "config", "filter.%s.clean" % name, command)
+            fixture_build.git(repo, "config", "filter.%s.smudge" % name, command)
+        rule = "*.py filter=%s\n" % name
+        if variant == "attributes_file":
+            self.write("notattrs.txt", rule, base=repo)
+            fixture_build.git(repo, "config", "core.attributesFile", "notattrs.txt")
+        elif variant == "nested_attributes":
+            self.write("shop/.gitattributes", rule, base=repo)
+        elif variant == "info_attributes":
+            self.write(".git/info/attributes", rule, base=repo)
+        else:
+            self.write(".gitattributes", rule, base=repo)
+        # A tracked file differs from the base commit, so a worktree diff in git would run the clean filter.
+        with open(os.path.join(repo, "shop", "pricing.py"), "a", encoding="utf-8") as handle:
+            handle.write("\n# local edit\n")
+        return sc, marker
+
+    def test_filter_drivers_never_run(self):
+        for variant in ("lower_case_name", "upper_case_name", "attributes_file", "include_path", "nested_attributes",
+                        "info_attributes"):
+            with self.subTest(variant=variant):
+                sc, marker = self._filter_variant(variant)
+                _, report, _ = self.verify(sc, "--base", "HEAD")
+                self.run_cli("scan-tests", "--repo", sc["repo"], expect=0)
+                self.run_cli("scan-completion", "--repo", sc["repo"], "--base", "HEAD", expect=0)
+                self.assertFalse(os.path.exists(marker), "a repository filter driver ran (%s)" % variant)
+                # The worktree diff is still computed, in Python.
+                self.assertIsNotNone(report["scope"]["diff"])
+                self.assertTrue(report["repo_fingerprint"]["dirty"])
+                self.assertEqual(report["repo_fingerprint"]["worktree_method"], "python")
+                if variant != "include_path":
+                    self.assertIn("git_config_risky", event_kinds(report))
 
     def test_invalid_revision_rejected(self):
         sc = self.scenario("delivered")

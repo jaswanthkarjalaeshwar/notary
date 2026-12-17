@@ -85,8 +85,9 @@ class RepoIndex:
         self.package_json = {}
 
     # -- building --------------------------------------------------------------
-    def build(self, listed=None):
+    def build(self, listed=None, tracked=False):
         fs = self.fs
+        self.tracked_listing = bool(tracked)
         rels = fs.filter_listed(listed) if listed is not None else list(fs.walk())
         self.files = sorted(set(rels))
         self.file_set = set(self.files)
