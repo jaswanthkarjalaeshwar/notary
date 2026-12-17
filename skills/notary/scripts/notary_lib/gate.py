@@ -1,0 +1,214 @@
+"""Advisory release gate driven by a versioned policy file.
+
+The decision is recomputed from ledger entries and findings; a decision
+embedded in a supplied ledger is ignored. Before deciding, entries are
+checked for internal consistency (status matches the rule, verified entries
+cite execution evidence where the rule requires it). Inconsistent entries
+are treated as untested. notary never deploys, merges or approves anything.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+
+from .common import InputError, UsageError, decode_text, severity_at_least, sha256_bytes
+from .ledger import EXECUTION_RULES, RULE_STATUS, STATUSES
+
+DECISIONS = ("ready", "ready_with_exceptions", "not_ready", "insufficient_evidence")
+STATEMENT = "Advisory only. notary never deploys, merges or approves a release."
+DEFAULT_POLICY = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                              "assets", "policies", "default.json")
+_SEVERITIES = ("info", "low", "medium", "high", "critical")
+
+
+def load_policy(path=None):
+    source = "user" if path else "default"
+    target = path or DEFAULT_POLICY
+    try:
+        with open(target, "rb") as handle:
+            raw = handle.read(65537)
+    except OSError as exc:
+        raise UsageError("cannot read policy file %s: %s" % (target, exc.strerror or exc))
+    if len(raw) > 65536:
+        raise InputError("policy file exceeds 64 KiB")
+    try:
+        policy = json.loads(decode_text(raw))
+    except ValueError as exc:
+        raise UsageError("policy file is not valid JSON: %s" % exc)
+    errors = validate_policy(policy)
+    if errors:
+        raise UsageError("invalid policy file: %s" % "; ".join(errors[:5]))
+    return policy, {"id": policy["policy_id"], "version": policy["version"], "sha256": sha256_bytes(raw),
+                    "source": source}
+
+
+def validate_policy(policy):
+    errors = []
+    if not isinstance(policy, dict):
+        return ["policy must be a JSON object"]
+    if policy.get("schema") != "notary.policy":
+        errors.append("schema must be 'notary.policy'")
+    for key in ("policy_id", "version"):
+        if not isinstance(policy.get(key), str) or not policy.get(key):
+            errors.append("%s must be a non-empty string" % key)
+    nr = policy.get("not_ready")
+    if not isinstance(nr, dict):
+        errors.append("not_ready must be an object")
+    else:
+        if not isinstance(nr.get("statuses"), list) or not all(s in STATUSES for s in nr.get("statuses", [])):
+            errors.append("not_ready.statuses must list ledger statuses")
+        if nr.get("min_finding_severity") not in _SEVERITIES:
+            errors.append("not_ready.min_finding_severity must be one of %s" % ", ".join(_SEVERITIES))
+        if not isinstance(nr.get("finding_categories"), list):
+            errors.append("not_ready.finding_categories must be a list")
+    ie = policy.get("insufficient_evidence")
+    if not isinstance(ie, dict):
+        errors.append("insufficient_evidence must be an object")
+    else:
+        if not isinstance(ie.get("statuses"), list) or not all(s in STATUSES for s in ie.get("statuses", [])):
+            errors.append("insufficient_evidence.statuses must list ledger statuses")
+        ratio = ie.get("min_verified_ratio")
+        if not isinstance(ratio, (int, float)) or isinstance(ratio, bool) or not 0 <= ratio <= 1:
+            errors.append("insufficient_evidence.min_verified_ratio must be a number from 0 to 1")
+        if not isinstance(ie.get("require_criteria"), bool):
+            errors.append("insufficient_evidence.require_criteria must be true or false")
+    ex = policy.get("exceptions")
+    if not isinstance(ex, dict):
+        errors.append("exceptions must be an object")
+    else:
+        if not isinstance(ex.get("allowed_statuses"), list) or not all(s in STATUSES for s in ex.get("allowed_statuses", [])):
+            errors.append("exceptions.allowed_statuses must list ledger statuses")
+        if not isinstance(ex.get("allowed_block_reasons"), list):
+            errors.append("exceptions.allowed_block_reasons must be a list")
+        mx = ex.get("max_exceptions")
+        if not isinstance(mx, int) or isinstance(mx, bool) or mx < 0:
+            errors.append("exceptions.max_exceptions must be a non-negative integer")
+    sec = policy.get("security", {})
+    if not isinstance(sec, dict):
+        errors.append("security must be an object")
+    return errors
+
+
+def consistency_issues(entries, evidence_by_id):
+    """Entries whose status is not backed by the ledger's own records."""
+    issues = {}
+    for entry in entries:
+        label = entry.get("label") or entry.get("id")
+        status = entry.get("status")
+        rule = entry.get("rule")
+        if status not in STATUSES:
+            issues[entry.get("id")] = "unknown status %r for %s" % (status, label)
+            continue
+        expected = RULE_STATUS.get(rule)
+        if expected is None:
+            issues[entry.get("id")] = "unknown rule %r for %s" % (rule, label)
+            continue
+        if expected != status:
+            issues[entry.get("id")] = "%s has status %s but rule %s yields %s" % (label, status, rule, expected)
+            continue
+        cited = entry.get("evidence") or []
+        missing = [e for e in cited if e not in evidence_by_id]
+        if missing:
+            issues[entry.get("id")] = "%s cites evidence that is not in the ledger (%s)" % (label, missing[0])
+            continue
+        if status == "verified" and rule in EXECUTION_RULES:
+            kinds = {evidence_by_id[e].get("kind") for e in cited}
+            provenance = {evidence_by_id[e].get("provenance") for e in cited if evidence_by_id[e].get("kind") == "independent_test_execution"}
+            if "independent_test_execution" not in kinds or provenance - {"observed"}:
+                issues[entry.get("id")] = "%s is verified by rule %s without execution evidence observed by notary" % (label, rule)
+    return issues
+
+
+def decide(entries, findings, security_events, policy, policy_ref, evidence_by_id=None):
+    evidence_by_id = evidence_by_id if evidence_by_id is not None else {}
+    inconsistent = consistency_issues(entries, evidence_by_id)
+    effective = []
+    for entry in entries:
+        status = entry.get("status")
+        if entry.get("id") in inconsistent:
+            status = "untested"
+        effective.append((entry, status))
+    reasons = []
+    exceptions = []
+    considered = [(e, s) for e, s in effective if s != "not_applicable"]
+    counts = {s: 0 for s in STATUSES}
+    for _, s in effective:
+        counts[s] = counts.get(s, 0) + 1
+    result = {"decision": None, "policy": policy_ref, "reasons": reasons, "exceptions": exceptions,
+              "counts": counts, "inconsistent_entries": sorted(inconsistent.values()), "advisory": True,
+              "statement": STATEMENT}
+    for issue in sorted(inconsistent.values()):
+        reasons.append("Ledger entry not trusted: %s." % issue)
+    if not considered:
+        result["decision"] = "insufficient_evidence"
+        reasons.append("No claims or criteria to evaluate.")
+        return result
+    has_criteria = any(e.get("source") == "criteria" for e, _ in considered)
+    if policy["insufficient_evidence"].get("require_criteria") and not has_criteria:
+        result["decision"] = "insufficient_evidence"
+        reasons.append("Policy requires acceptance criteria and none were supplied.")
+        return result
+    nr = policy["not_ready"]
+    failed = [e for e, s in considered if s in nr["statuses"]]
+    blocking_findings = [f for f in findings if severity_at_least(f.get("severity", "info"), nr["min_finding_severity"])
+                         and f.get("category") in nr["finding_categories"]]
+    if failed or blocking_findings:
+        result["decision"] = "not_ready"
+        for e in failed[:10]:
+            reasons.append("%s %s is %s (rule %s)." % (e.get("source", "").replace("_", " "), e.get("label"),
+                                                       e.get("status"), e.get("rule")))
+        for f in blocking_findings[:10]:
+            reasons.append("%s finding %s: %s." % (f.get("severity"), f.get("id"), f.get("title")))
+        return result
+    ie = policy["insufficient_evidence"]
+    missing = [e for e, s in considered if s in ie["statuses"]]
+    ex = policy["exceptions"]
+    bad_blocks = [e for e, s in considered if s == "blocked" and e.get("status_reason") not in ex["allowed_block_reasons"]]
+    if missing or bad_blocks:
+        result["decision"] = "insufficient_evidence"
+        for e in missing[:10]:
+            reasons.append("%s %s is untested: %s." % (e.get("source", "").replace("_", " "), e.get("label"),
+                                                       e.get("status_reason")))
+        for e in bad_blocks[:10]:
+            reasons.append("%s %s is blocked: %s." % (e.get("source", "").replace("_", " "), e.get("label"),
+                                                      e.get("status_reason")))
+        return result
+    for e, s in considered:
+        if s == "verified":
+            continue
+        if s in ex["allowed_statuses"] and (s != "blocked" or e.get("status_reason") in ex["allowed_block_reasons"]):
+            exceptions.append({"entry": e.get("label"), "id": e.get("id"), "status": s, "reason": e.get("status_reason"),
+                               "uncertainty": (e.get("uncertainty") or [""])[0]})
+        else:
+            result["decision"] = "insufficient_evidence"
+            reasons.append("%s %s has status %s, which the policy does not accept." % (
+                e.get("source", "").replace("_", " "), e.get("label"), s))
+            return result
+    verified = sum(1 for _, s in considered if s == "verified")
+    ratio = verified / len(considered)
+    if exceptions and ratio < ie["min_verified_ratio"]:
+        result["decision"] = "insufficient_evidence"
+        reasons.append("Only %d of %d evaluated items are verified; the policy requires at least %d%%." % (
+            verified, len(considered), int(ie["min_verified_ratio"] * 100)))
+        return result
+    if len(exceptions) > ex["max_exceptions"]:
+        result["decision"] = "insufficient_evidence"
+        reasons.append("%d exceptions exceed the policy maximum of %d." % (len(exceptions), ex["max_exceptions"]))
+        return result
+    injected = [ev for ev in security_events if ev.get("kind") == "untrusted_instruction_observed"]
+    if not exceptions:
+        if injected and policy.get("security", {}).get("instruction_events_downgrade_ready", True):
+            exceptions.append({"entry": None, "id": None, "status": "security_event",
+                               "reason": "instruction_like_content_in_inputs",
+                               "uncertainty": "Inputs contained instruction-like text; it was ignored and needs review."})
+            result["decision"] = "ready_with_exceptions"
+            reasons.append("All items verified, but inputs contained instruction-like text (%d event(s))." % len(injected))
+            return result
+        result["decision"] = "ready"
+        reasons.append("All %d evaluated items are verified under policy %s %s." % (
+            len(considered), policy_ref["id"], policy_ref["version"]))
+        return result
+    result["decision"] = "ready_with_exceptions"
+    reasons.append("%d of %d items verified; %d documented exception(s)." % (verified, len(considered), len(exceptions)))
+    return result

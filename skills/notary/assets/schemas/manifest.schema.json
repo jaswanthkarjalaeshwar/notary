@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jaswanthkarjalaeshwar/notary/skills/notary/assets/schemas/manifest.schema.json",
+  "title": "notary verification manifest",
+  "description": "Version 1.0.0. A sanitized reproducibility package derived from a verify ledger.",
+  "type": "object",
+  "required": ["schema", "schema_version", "tool", "generated_at", "source_ledger", "repo_fingerprint", "artifacts",
+               "verification_methods", "entries", "evidence_references", "environment_assumptions", "limitations", "rerun",
+               "integrity_note"],
+  "properties": {
+    "schema": {"const": "notary.manifest"},
+    "schema_version": {"type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$"},
+    "tool": {"type": "object", "required": ["name", "version"]},
+    "generated_at": {"type": "string"},
+    "source_ledger": {"type": "object", "required": ["run_id", "sha256"]},
+    "repo_fingerprint": {"type": ["object", "null"]},
+    "artifacts": {"type": "array", "items": {"type": "object", "required": ["id", "kind", "ref", "sha256", "provenance"]}},
+    "verification_methods": {"type": "array", "items": {"type": "string"}},
+    "entries": {"type": "array", "items": {"type": "object", "required": ["id", "label", "status", "rule", "evidence"]}},
+    "evidence_references": {"type": "array", "items": {"type": "object", "required": ["id", "kind", "provenance"]}},
+    "environment_assumptions": {"type": "array", "items": {"type": "string"}},
+    "limitations": {"type": "array", "items": {"type": "string"}},
+    "rerun": {"type": "object", "required": ["description", "argv"],
+              "properties": {"argv": {"type": "array", "items": {"type": "string"}}}},
+    "integrity_note": {"type": "string"}
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "schema": "notary.policy",
+  "policy_id": "notary-default",
+  "version": "1.0.0",
+  "description": "Default advisory release policy. Any failed item or high severity finding means not ready. Untested items, contradictory criteria and other unaccepted blocks mean insufficient evidence. Partially verified items and blocks that need a human or an external system are documented exceptions, provided at least half of the evaluated items are verified.",
+  "not_ready": {
+    "statuses": [
+      "failed"
+    ],
+    "min_finding_severity": "high",
+    "finding_categories": [
+      "test_integrity",
+      "false_completion",
+      "evidence_integrity",
+      "traceability",
+      "execution"
+    ]
+  },
+  "insufficient_evidence": {
+    "statuses": [
+      "untested"
+    ],
+    "require_criteria": false,
+    "min_verified_ratio": 0.5
+  },
+  "exceptions": {
+    "allowed_statuses": [
+      "partially_verified",
+      "blocked"
+    ],
+    "allowed_block_reasons": [
+      "requires_human_judgment",
+      "external_evidence_required",
+      "live_third_party_unverifiable",
+      "requires_measurement"
+    ],
+    "max_exceptions": 10
+  },
+  "security": {
+    "instruction_events_downgrade_ready": true
+  }
+}

@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/jaswanthkarjalaeshwar/notary/skills/notary/assets/schemas/report.schema.json",
+  "title": "notary report",
+  "description": "Output of every notary command. Version 1.0.0. The JSON output of verify is also the ledger file consumed by gate, manifest and compare.",
+  "type": "object",
+  "required": ["schema", "schema_version", "tool", "command", "run", "status", "execution", "scope", "inputs", "summary",
+               "findings", "evidence", "coverage", "unresolved_questions", "warnings", "security_events", "resources",
+               "next_actions"],
+  "properties": {
+    "schema": {"const": "notary.report"},
+    "schema_version": {"type": "string", "pattern": "^1\\.[0-9]+\\.[0-9]+$"},
+    "tool": {
+      "type": "object", "required": ["name", "version"],
+      "properties": {"name": {"const": "notary"}, "version": {"type": "string"}}
+    },
+    "command": {"enum": ["extract", "verify", "scan-tests", "scan-completion", "gate", "compare", "capabilities"]},
+    "run": {
+      "type": "object", "required": ["id", "started_at", "finished_at", "deterministic"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^RUN-[0-9a-f]{12}$"},
+        "started_at": {"type": "string"},
+        "finished_at": {"type": "string"},
+        "deterministic": {"type": "boolean"}
+      }
+    },
+    "status": {
+      "type": "object", "required": ["state", "reasons"],
+      "properties": {
+        "state": {"enum": ["complete", "partial", "blocked", "failed"]},
+        "reasons": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "execution": {
+      "type": "object", "required": ["mode", "capabilities", "limitations"],
+      "properties": {
+        "mode": {"enum": ["full", "standard", "restricted", "advisory"]},
+        "capabilities": {
+          "type": "object", "required": ["available", "unavailable"],
+          "properties": {
+            "available": {"type": "array", "items": {"type": "string"}},
+            "unavailable": {"type": "array", "items": {"type": "string"}}
+          }
+        },
+        "limitations": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "scope": {"type": "object"},
+    "inputs": {"type": "array", "items": {"$ref": "#/$defs/input"}},
+    "summary": {"type": "object"},
+    "ledger": {"type": "array", "items": {"$ref": "#/$defs/entry"}},
+    "claims": {"type": "array", "items": {"type": "object"}},
+    "traceability": {"type": "array", "items": {"$ref": "#/$defs/trace"}},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+    "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+    "artifacts": {"type": "array", "items": {"type": "object"}},
+    "dynamic": {"$ref": "#/$defs/dynamic"},
+    "repo_fingerprint": {"type": ["object", "null"]},
+    "gate": {"$ref": "#/$defs/gate"},
+    "comparison": {"type": "object"},
+    "impact": {"type": "object"},
+    "coverage": {
+      "type": "object", "required": ["analyzed", "skipped", "unsupported", "notes"],
+      "properties": {
+        "analyzed": {"type": "object"},
+        "skipped": {"type": "array"},
+        "unsupported": {"type": "array"},
+        "notes": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "unresolved_questions": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["id", "kind", "question"],
+        "properties": {"id": {"type": "string"}, "kind": {"type": "string"}, "question": {"type": "string"},
+                       "related": {"type": "array"}}
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {"type": "object", "required": ["code", "message"],
+                "properties": {"code": {"type": "string"}, "message": {"type": "string"}}}
+    },
+    "security_events": {"type": "array", "items": {"$ref": "#/$defs/security_event"}},
+    "resources": {"type": "object", "required": ["elapsed_ms"], "properties": {"elapsed_ms": {"type": ["integer", "null"]}}},
+    "next_actions": {"type": "array", "items": {"$ref": "#/$defs/next_action"}}
+  },
+  "$defs": {
+    "status": {"enum": ["verified", "partially_verified", "failed", "blocked", "untested", "not_applicable"]},
+    "input": {
+      "type": "object", "required": ["id", "kind", "ref", "sha256", "provenance"],
+      "properties": {
+        "id": {"type": "string"},
+        "kind": {"enum": ["criteria", "agent_summary", "plan", "diff", "test_results", "impact_report", "baseline_ledger",
+                          "policy", "ledger", "repository"]},
+        "ref": {"type": "string"},
+        "sha256": {"type": ["string", "null"]},
+        "provenance": {"enum": ["user_supplied", "agent_supplied", "observed", "untrusted_report"]}
+      }
+    },
+    "entry": {
+      "type": "object",
+      "required": ["id", "label", "source", "text", "claim_type", "claimed", "criterion_ids", "implementation",
+                   "required_evidence", "verification_method", "evidence", "status", "rule", "status_reason",
+                   "uncertainty", "basis"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^(CLM|PLN|CRT|USR)-[0-9a-f]{12}$"},
+        "label": {"type": "string"},
+        "source": {"enum": ["agent_summary", "criteria", "plan", "user"]},
+        "text": {"type": "string"},
+        "claim_type": {"enum": ["tests_pass", "deployed", "tests_added", "fixed", "removed", "integrated", "performance",
+                                "documented", "refactored", "implemented", "other"]},
+        "claimed": {"type": "boolean"},
+        "criterion_ids": {"type": "array", "items": {"type": "string"}},
+        "implementation": {"type": "array", "items": {"type": "object", "required": ["path", "via"]}},
+        "related_tests": {"type": "array", "items": {"type": "object", "required": ["id", "path", "name", "executed_outcome"]}},
+        "required_evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence_kind"}},
+        "verification_method": {"type": "string"},
+        "evidence": {"type": "array", "items": {"type": "string", "pattern": "^E-[0-9a-f]{12}$"}},
+        "findings": {"type": "array", "items": {"type": "string"}},
+        "status": {"$ref": "#/$defs/status"},
+        "rule": {"type": "string", "pattern": "^[A-Z][0-9A-Z]{1,3}$"},
+        "status_reason": {"type": "string"},
+        "uncertainty": {"type": "array", "items": {"type": "string"}},
+        "basis": {"enum": ["observed", "derived", "inferred", "user_claim", "assumption", "unknown"]}
+      }
+    },
+    "trace": {
+      "type": "object", "required": ["criterion", "entry_id", "status", "implementation", "tests", "missing_validation", "traced"],
+      "properties": {
+        "criterion": {"type": "string"},
+        "status": {"$ref": "#/$defs/status"},
+        "traced": {"enum": ["explicit", "heuristic", "none"]},
+        "missing_validation": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "evidence_kind": {"enum": ["runtime_observation", "independent_test_execution", "reproduced_failure",
+                               "static_implementation", "existing_test_artifact", "documentation", "agent_assertion",
+                               "user_assertion"]},
+    "evidence": {
+      "type": "object", "required": ["id", "kind", "source", "lines", "excerpt", "sha256", "provenance", "method", "summary"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^E-[0-9a-f]{12}$"},
+        "kind": {"$ref": "#/$defs/evidence_kind"},
+        "source": {"type": "object"},
+        "lines": {"type": ["array", "null"]},
+        "excerpt": {
+          "anyOf": [
+            {"type": "null"},
+            {"type": "object", "required": ["text", "untrusted", "truncated"],
+             "properties": {"text": {"type": "string", "maxLength": 240}, "untrusted": {"const": true},
+                            "truncated": {"type": "boolean"}}}
+          ]
+        },
+        "sha256": {"type": ["string", "null"]},
+        "provenance": {"enum": ["observed", "agent_supplied", "user_supplied"]},
+        "method": {"type": "string"},
+        "summary": {"type": "string"}
+      }
+    },
+    "finding": {
+      "type": "object", "required": ["id", "category", "kind", "title", "severity", "basis", "method", "confidence", "evidence", "details"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^F-[0-9a-f]{12}$"},
+        "category": {"enum": ["test_integrity", "false_completion", "evidence_integrity", "traceability", "execution"]},
+        "kind": {"type": "string"},
+        "title": {"type": "string"},
+        "severity": {"enum": ["info", "low", "medium", "high", "critical"]},
+        "basis": {"enum": ["observed", "derived", "inferred", "user_claim", "assumption", "unknown"]},
+        "method": {"type": "string"},
+        "confidence": {
+          "type": "object", "required": ["level", "basis"],
+          "properties": {"level": {"enum": ["high", "medium", "low"]}, "basis": {"type": "string"}}
+        },
+        "evidence": {"type": "array", "items": {"type": "string"}},
+        "details": {"type": "object"}
+      }
+    },
+    "dynamic": {
+      "type": "object", "required": ["requested", "state", "reasons"],
+      "properties": {
+        "requested": {"type": "boolean"},
+        "state": {"enum": ["not_requested", "blocked", "completed", "partial"]},
+        "reasons": {"type": "array", "items": {"type": "string"}},
+        "isolation": {"type": "object"},
+        "preflight": {"type": "object"},
+        "runs": {"type": "array"}
+      }
+    },
+    "gate": {
+      "type": "object", "required": ["decision", "policy", "reasons", "exceptions", "advisory", "statement"],
+      "properties": {
+        "decision": {"enum": ["ready", "ready_with_exceptions", "not_ready", "insufficient_evidence"]},
+        "policy": {"type": "object", "required": ["id", "version", "sha256", "source"]},
+        "reasons": {"type": "array", "items": {"type": "string"}},
+        "exceptions": {"type": "array"},
+        "advisory": {"const": true},
+        "statement": {"type": "string"}
+      }
+    },
+    "security_event": {
+      "type": "object", "required": ["id", "kind", "detail", "action", "evidence"],
+      "properties": {
+        "id": {"type": "string"},
+        "kind": {"type": "string"},
+        "detail": {"type": "string"},
+        "action": {"type": "string"},
+        "evidence": {"type": "array"}
+      }
+    },
+    "next_action": {
+      "type": "object", "required": ["id", "kind", "text", "rationale", "requires_authorization"],
+      "properties": {
+        "id": {"type": "string"},
+        "kind": {"const": "advisory"},
+        "text": {"type": "string"},
+        "rationale": {"type": "string"},
+        "requires_authorization": {"type": "boolean"}
+      }
+    }
+  }
+}
