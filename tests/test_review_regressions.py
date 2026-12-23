@@ -113,6 +113,38 @@ class H1WeakTests(NotaryTestCase):
         self.assertNotIn(report["gate"]["decision"], ("ready", "ready_with_exceptions"))
 
 
+class H2ExistenceCoverage(NotaryTestCase):
+    def _removal_repo(self, rel, body):
+        repo = os.path.join(self.tmp, "removal")
+        self.write("app/__init__.py", "", base=repo)
+        self.write("app/core.py", "def keep(value):\n    return value + 1\n", base=repo)
+        self.write(rel, body, base=repo)
+        if HAVE_GIT:
+            fixture_build.git(repo, "init", "-q")
+            fixture_build.git(repo, "add", "-A")
+            fixture_build.git(repo, "commit", "-q", "-m", "base")
+        summary = self.write("summary.md", "- Removed the deprecated `legacy_reset` helper.\n")
+        return repo, summary
+
+    def test_tracked_file_in_build_folder_is_checked(self):
+        repo, summary = self._removal_repo("build/compat.py", "def legacy_reset(token):\n    return token\n")
+        _, report, _ = self.run_cli("verify", "--repo", repo, "--summary", summary, "--deterministic", expect=0)
+        self.assertEqual((entry(report, "S1")["status"], entry(report, "S1")["rule"]), ("failed", "R1"))
+
+    def test_oversize_file_is_searched_and_coverage_is_partial(self):
+        body = "def legacy_reset(token):\n    return token\n" + "# padding line for size\n" * 400
+        repo, summary = self._removal_repo("app/compat.py", body)
+        _, report, _ = self.run_cli("verify", "--repo", repo, "--summary", summary, "--max-file-bytes", "2000",
+                                    "--deterministic", expect=0)
+        self.assertEqual((entry(report, "S1")["status"], entry(report, "S1")["rule"]), ("failed", "R1"))
+        self.assertEqual(report["status"]["state"], "partial")
+
+    def test_removal_verified_only_when_every_file_was_checked(self):
+        repo, summary = self._removal_repo("app/compat.py", "def modern_reset(token):\n    return token\n")
+        _, report, _ = self.run_cli("verify", "--repo", repo, "--summary", summary, "--deterministic", expect=0)
+        self.assertEqual((entry(report, "S1")["status"], entry(report, "S1")["rule"]), ("verified", "R2"))
+
+
 @unittest.skipUnless(HAVE_GIT, "git is required for these fixtures")
 class H3StaticOnlyReady(NotaryTestCase):
     def test_no_ready_without_execution(self):

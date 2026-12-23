@@ -199,12 +199,12 @@ def render_markdown(report, detail="summary"):
     if ledger:
         lines.append("## Ledger")
         lines.append("")
-        lines.append("| Item | Source | Type | Status | Rule | Why |")
+        lines.append("| Item | Text (untrusted) | Type | Status | Rule | Why |")
         lines.append("|---|---|---|---|---|---|")
         for e in ledger:
             why = e["uncertainty"][0] if e["uncertainty"] else e["status_reason"].replace("_", " ")
             lines.append("| %s | %s | %s | %s | %s | %s |" % (
-                _cell(e["label"], 20), e["source"].replace("_", " "), e["claim_type"].replace("_", " "),
+                _cell(e["label"], 20), _code(e["text"], 70), e["claim_type"].replace("_", " "),
                 _STATUS_LABEL.get(e["status"], e["status"]), e["rule"], _cell(why, 140)))
         lines.append("")
         if detail == "full":

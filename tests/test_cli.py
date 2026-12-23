@@ -63,7 +63,9 @@ class CliCommands(NotaryTestCase):
         self.assertIn("# notary verification report", text)
         self.assertIn("NOT READY", text)
         self.assertIn("### Entries", text)
-        self.assertIn("| S2 | agent summary | implemented | FAILED | I1 |", text)
+        row = [line for line in text.splitlines() if line.startswith("| S2 |")][0]
+        self.assertIn("`Added 'send_receipt_email()' in shop/notify.py", row)
+        self.assertIn("| implemented | FAILED | I1 |", row)
         with open(md, encoding="utf-8") as handle:
             self.assertEqual(handle.read(), text)
 

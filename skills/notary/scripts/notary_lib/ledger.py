@@ -240,10 +240,9 @@ class LedgerBuilder:
                 for sym in syms[:3]:
                     impl.append(self._symbol_impl(sym, "explicit_symbol", True))
             else:
-                raw = index.raw_mentions(name.split(".")[-1])
-                conclusive = index.coverage_complete() and not raw
-                missing.append({"kind": "symbol", "name": name, "conclusive": conclusive, "candidates": raw[:3],
-                                "is_test": False})
+                state, where = index.absence(name)
+                missing.append({"kind": "symbol", "name": name, "conclusive": state == "absent", "candidates": where[:3],
+                                "is_test": False, "state": state})
         for name in refs["weak_symbols"]:
             syms = [s for s in index.find_symbols(name) if not s.get("is_test_code")]
             for sym in syms[:2]:
@@ -796,13 +795,22 @@ class LedgerBuilder:
         if not targets and not files:
             ctx["uncertainty"].append("The removal names no file or symbol to check.")
             return "untested", "R3", "nothing_to_check"
-        present = []
+        present, unknown = [], []
         for name in targets:
             syms = [s for s in index.find_symbols(name) if not s.get("is_test_code")]
             if syms:
                 present.append(name)
                 for sym in syms[:2]:
                     ctx["evidence"].append(self._impl_evidence(self._symbol_impl(sym, "explicit_symbol", True)))
+                continue
+            state, where = index.absence(name)
+            if state in ("present", "present_unindexed"):
+                present.append(name)
+                ctx["evidence"].append(self.store.add(
+                    "static_implementation", "%s is still defined in %s (found by a text search; the file was not "
+                    "indexed)" % (name, ", ".join(where)), path=where[0] if where else None, method="text_search"))
+            elif state == "unknown":
+                unknown.append((name, where))
         for f in files:
             found, _ = index.find_file(f)
             if found:
@@ -811,12 +819,16 @@ class LedgerBuilder:
         if present:
             ctx["uncertainty"].append("Still present: %s." % ", ".join(present[:3]))
             return "failed", "R1", "still_present"
+        if unknown:
+            names = ", ".join("%s (unchecked: %s)" % (n, ", ".join(w[:2]) or "budget reached") for n, w in unknown[:3])
+            ctx["uncertainty"].append("Not every file could be checked, so absence is not proven: %s." % names)
+            for name, where in unknown:
+                ctx["evidence"].append(self._absence_evidence({"kind": "symbol", "name": name, "conclusive": False,
+                                                               "candidates": list(where)}))
+            return "untested", "R3", "absence_inconclusive"
         for name in targets + files:
             ctx["evidence"].append(self._absence_evidence({"kind": "symbol" if name in targets else "file", "name": name,
-                                                           "conclusive": index.coverage_complete(), "candidates": []}))
-        if not index.coverage_complete():
-            ctx["uncertainty"].append("The scan was incomplete, so absence is not conclusive.")
-            return "untested", "R3", "absence_inconclusive"
+                                                           "conclusive": True, "candidates": []}))
         return "verified", "R2", "absent"
 
     def _rule_deployed(self, entry, ctx):

@@ -329,7 +329,7 @@ class RepoIndex:
 
     # -- queries ---------------------------------------------------------------
     def coverage_complete(self, language=None) -> bool:
-        if self.fs.budget_hit:
+        if self.fs.budget_hit or self.code_files_unindexed():
             return False
         for rel, _ in self.parse_errors:
             if language is None:
@@ -339,6 +339,40 @@ class RepoIndex:
             if language == "js" and rel.lower().endswith(jsscan.JS_EXTENSIONS):
                 return False
         return True
+
+    def code_files_unindexed(self):
+        """Python or JS/TS files that are listed but were not indexed (size, budget, binary or unreadable)."""
+        out = []
+        for rel in self.files:
+            lower = rel.lower()
+            if (lower.endswith(PY_EXT) or (lower.endswith(jsscan.JS_EXTENSIONS) and not lower.endswith(".d.ts"))) \
+                    and rel not in self.py and rel not in self.js:
+                out.append(rel)
+        return out
+
+    def absence(self, name: str):
+        """Whether a symbol is defined anywhere in the listed files.
+
+        Returns (state, files) with state 'present' (indexed), 'present_unindexed' (found by a streaming
+        text search in a file that could not be indexed), 'unknown' (some file could not be checked) or
+        'absent' (every listed code file was checked).
+        """
+        if self.find_symbols(name):
+            return "present", []
+        leaf = name.split(".")[-1]
+        possible = self.raw_mentions(leaf)
+        if possible:
+            return "unknown", possible[:5]
+        unchecked = []
+        for rel in self.code_files_unindexed():
+            found = self.fs.contains_identifier(rel, leaf)
+            if found:
+                return "present_unindexed", [rel]
+            if found is None:
+                unchecked.append(rel)
+        if unchecked or self.fs.budget_hit:
+            return "unknown", unchecked[:5]
+        return "absent", []
 
     def raw_mentions(self, name: str, paths=None):
         """Files whose raw text defines ``name`` (fallback for unparsed files)."""

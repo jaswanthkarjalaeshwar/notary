@@ -275,7 +275,19 @@ def cmd_manifest(args, ctx):
     return EXIT_OK
 
 
+def _utf8_streams():
+    """Write reports as UTF-8 whatever the console code page, so non-ASCII paths and text never crash output."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv=None):
+    _utf8_streams()
     parser = build_parser()
     try:
         args = parser.parse_args(argv)

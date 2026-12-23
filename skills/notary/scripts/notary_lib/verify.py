@@ -99,6 +99,12 @@ class Workspace:
             report.unsupported.append({"path": path, "reason": sanitize(error, 200)["text"]})
         if index.parse_errors:
             report.degrade("partial", "%d file(s) could not be parsed" % len(index.parse_errors))
+        unindexed = index.code_files_unindexed()
+        if unindexed:
+            report.degrade("partial", "%d code file(s) were not indexed (size, budget or unreadable); existence "
+                                      "checks searched them as text where possible" % len(unindexed))
+            for rel in unindexed[:50]:
+                report.unsupported.append({"path": rel, "reason": "not indexed (size, budget or unreadable)"})
         others = len([f for f in index.files if not f.lower().endswith((".py", ".pyi", ".js", ".jsx", ".ts", ".tsx", ".mjs",
                                                                          ".cjs", ".mts", ".cts"))])
         if others:
