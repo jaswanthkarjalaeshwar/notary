@@ -86,6 +86,8 @@ _DEPLOY_FILES = re.compile(r"(?:^|/)(?:Dockerfile|docker-compose\.ya?ml|vercel\.
 _DOC_WORDS = {"readme", "docs", "doc", "documentation", "document", "documented", "guide", "setup", "usage",
               "instructions", "section", "changelog", "step", "steps", "api"}
 ENV_CLASSES = ("missing_dependency", "environment", "timeout", "executable_missing")
+IN_PROCESS_NOTE = ("The test ran in the same process as the code under review; notary found no known tampering, "
+                   "which is not proof of honesty.")
 _INTEGRITY_BLOCKING = {"no_assertions", "trivial_assertion", "skipped_test", "early_return", "disabled_assertion",
                        "swallowed_assertion", "mocks_unit_under_test", "hardcoded_success", "todo_test"}
 
@@ -606,6 +608,7 @@ class LedgerBuilder:
         qualified = [r for r in executed if r["runtime"]["outcome"] == "passed" and r["meaningful"]
                      and r["relation"] != "imports_file"]
         if qualified and explicit_trace and not stub:
+            ctx["uncertainty"].append(IN_PROCESS_NOTE)
             return "verified", "I6", "related_test_passed"
         # Partial: explain precisely what is missing.
         if not related:
@@ -725,6 +728,7 @@ class LedgerBuilder:
                     caveats.append("no tests were found statically to compare with")
                 ctx["uncertainty"].append("Tests passed, but %s." % "; ".join(caveats))
                 return "partially_verified", "T3", "passed_with_caveats"
+            ctx["uncertainty"].append(IN_PROCESS_NOTE)
             return "verified", "T1", "tests_passed_here"
         usable = [a for a in self.artifacts if a.get("usable")]
         unusable = [a for a in self.artifacts if not a.get("usable")]

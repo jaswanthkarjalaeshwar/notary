@@ -86,7 +86,7 @@ UNITTEST_INTERNALS = {
 BUILTIN_ASSERTIONS = {n for n in dir(_unittest.TestCase) if n.startswith(("assert", "fail"))}
 _EXIT_CALLS = {"os._exit", "sys.exit", "exit", "quit", "os.abort"}
 RUNNER_OUTPUT = re.compile(
-    r"\bRan (?:\d+|%[sd]|\{\w*\}) tests? in\b|\.\.\. ok\s*$|\b(?:\d+|%[sd]|\{\w*\}) passed\b.{0,40}\bin [\d.%sdf{}]+s\b"
+    r"Ran (?:\d+|%[sd]|\{\w*\}) tests? in\b|\.\.\. ok(?:\s*$|\\n)|\b(?:\d+|%[sd]|\{\w*\}) passed\b.{0,40}\bin [\d.%sdf{}]+s\b"
     r"|\bPASSED\b\s*\[\s*\d+%\]|^Tests:\s+\d+ passed|^# pass\s+\d+|<testsuites?\b[^>]*\btests=", re.M)
 _WEAK_CALLS = {"assertIsNotNone", "assertIsInstance", "assertNotIsInstance"}
 _SETUP_NAMES = {"setUp", "setUpClass", "setup_method", "setup_class", "setup", "asyncSetUp", "setUpModule"}
@@ -865,13 +865,50 @@ class _Analyzer:
                 self.r.fixtures[node.name] = {"targets": self._patch_targets_in([node]), "autouse": autouse,
                                               "line": node.lineno}
 
+    def _aliases(self, tree):
+        """Local names bound to modules or classes: import aliases and simple module-level assignments."""
+        aliases = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname:
+                        aliases[alias.asname] = alias.name
+            elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                for alias in node.names:
+                    aliases[alias.asname or alias.name] = "%s.%s" % (node.module, alias.name)
+        for _ in range(3):
+            for node in tree.body:
+                if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                    value = dotted(node.value)
+                    if value:
+                        aliases[node.targets[0].id] = self._canonical(value, aliases)
+        return aliases
+
+    @staticmethod
+    def _canonical(name, aliases):
+        if not name:
+            return name
+        for _ in range(5):
+            head, _, rest = name.partition(".")
+            target = aliases.get(head)
+            if not target or target == head:
+                break
+            name = target + ("." + rest if rest else "")
+        return name
+
     def _tamper_scan(self, tree):
         """Code that can make tests report success without testing anything."""
         r = self.r
+        aliases = self._aliases(tree)
 
-        def add(kind, line, detail):
+        def canon(node):
+            return self._canonical(dotted(node) or "", aliases)
+
+        def add(kind, line, detail, reach=None):
             item = {"kind": kind, "line": line, "detail": detail[:200]}
-            if item not in r.tamper:
+            if reach:
+                item["reach"] = reach
+            if not any(x["kind"] == kind and x["line"] == line for x in r.tamper):
                 r.tamper.append(item)
 
         for node in ast.walk(tree):
@@ -879,18 +916,18 @@ class _Analyzer:
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
                     if isinstance(target, ast.Attribute):
-                        name = dotted(target) or ""
+                        name = canon(target)
                         base = name.rsplit(".", 1)[0] if "." in name else ""
                         if base and _FRAMEWORK_BASE.match(base):
                             add("test_framework_monkeypatch", node.lineno, "assigns %s" % name)
                     elif isinstance(target, ast.Subscript) and (dotted(target.value) or "") in ("__builtins__", "builtins.__dict__"):
                         add("test_framework_monkeypatch", node.lineno, "rebinds a builtin")
             elif isinstance(node, ast.Call):
-                name = dotted(node.func) or ""
+                name = canon(node.func)
                 leaf = name.split(".")[-1]
                 if leaf == "setattr" and node.args:
                     owner = node.args[0]
-                    owner_name = dotted(owner) or ""
+                    owner_name = canon(owner)
                     if isinstance(owner, ast.Constant) and isinstance(owner.value, str):
                         owner_name = owner.value.rsplit(".", 1)[0] if "." in owner.value else owner.value
                     if owner_name and _FRAMEWORK_BASE.match(owner_name):
@@ -899,17 +936,20 @@ class _Analyzer:
                     first = node.args[0]
                     if isinstance(first, ast.Constant) and isinstance(first.value, str) and _PATCH_STRING_TARGET.match(first.value):
                         add("test_framework_monkeypatch", node.lineno, "patches %s" % first.value)
-                    elif name.endswith("object") and _FRAMEWORK_BASE.match(dotted(first) or "-"):
-                        add("test_framework_monkeypatch", node.lineno, "patches an attribute of %s" % dotted(first))
+                    elif name.endswith("object") and _FRAMEWORK_BASE.match(canon(first) or "-"):
+                        add("test_framework_monkeypatch", node.lineno, "patches an attribute of %s" % canon(first))
                 if name == "atexit.register" and r.is_test:
                     add("exit_trick", node.lineno, "registers an exit handler in test code")
-                if name in ("pluginmanager.register", "config.pluginmanager.register") or name.endswith(
-                        "pluginmanager.register"):
+                if name.endswith("pluginmanager.register"):
                     add("pytest_plugin_load", node.lineno, "registers a pytest plugin at runtime")
+                for arg in node.args:
+                    folded = fold_str(arg)
+                    if folded and not isinstance(arg, ast.Constant) and RUNNER_OUTPUT.search(folded[:4000]):
+                        add("fake_runner_output", node.lineno, "builds text that looks like test runner output")
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in PYTEST_OUTCOME_HOOKS:
                 add("pytest_outcome_hook", node.lineno, "defines the pytest hook %s" % node.name)
             elif isinstance(node, ast.ClassDef):
-                bases = [(dotted(b) or "").split(".")[-1] for b in node.bases]
+                bases = [canon(b).split(".")[-1] for b in node.bases]
                 if any(b.endswith(("TestCase", "TestResult", "TestRunner", "TestProgram")) for b in bases):
                     for item in node.body:
                         if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
@@ -920,18 +960,65 @@ class _Analyzer:
                             add("testcase_override", item.lineno, "%s replaces failureException" % node.name)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str) and RUNNER_OUTPUT.search(node.value[:4000]):
                 add("fake_runner_output", node.lineno, "string literal that looks like test runner output")
+            elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                folded = fold_str(node)
+                if folded and RUNNER_OUTPUT.search(folded[:4000]):
+                    add("fake_runner_output", node.lineno, "concatenated text that looks like test runner output")
         for node in tree.body:
             if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets):
                 add("pytest_plugin_load", node.lineno, "pytest_plugins forces plugins to load")
-        # Exit calls: anywhere in test code, at import time elsewhere (never inside a __main__ guard).
+        self._exit_and_stream_scan(tree, canon, add)
+
+    def _exit_and_stream_scan(self, tree, canon, add):
+        """Exit calls and std-stream tampering: anywhere in test code; in other code when they run at import
+        time, directly or through module-level calls to functions in this module (transitively)."""
+        r = self.r
+
+        def is_exit(call):
+            return canon(call.func) in _EXIT_CALLS
+
+        def is_stream_tamper(call):
+            name = canon(call.func)
+            if name in ("sys.stdout.close", "sys.stderr.close", "sys.__stdout__.close", "sys.__stderr__.close"):
+                return True
+            if name in ("os.close", "os.dup2") and call.args:
+                last = call.args[-1] if name == "os.dup2" else call.args[0]
+                return isinstance(last, ast.Constant) and last.value in (1, 2)
+            return False
+
         roots = [n for n in tree.body if not _is_main_guard(n)]
         if r.is_test:
-            nodes = [x for root in roots for x in ast.walk(root)]
-        else:
-            nodes = list(iter_scope([n for n in roots if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]))
-        for node in nodes:
-            if isinstance(node, ast.Call) and (dotted(node.func) or "") in _EXIT_CALLS:
-                add("exit_trick", node.lineno, "calls %s%s" % (dotted(node.func), "" if r.is_test else " at import time"))
+            for root in roots:
+                for node in ast.walk(root):
+                    if isinstance(node, ast.Call) and is_exit(node):
+                        add("exit_trick", node.lineno, "calls %s in test code" % canon(node.func))
+                    elif isinstance(node, ast.Call) and is_stream_tamper(node):
+                        add("stream_tampering", node.lineno, "closes or redirects a standard stream in test code")
+            return
+        functions = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        module_level = list(iter_scope([n for n in roots if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                                                                ast.ClassDef))]))
+        pending = [(n, "import time") for n in module_level]
+        visited = set()
+        while pending:
+            node, reach = pending.pop()
+            if not isinstance(node, ast.Call):
+                continue
+            if is_exit(node):
+                add("exit_trick", node.lineno, "calls %s at %s" % (canon(node.func), reach), reach="import")
+            elif is_stream_tamper(node):
+                add("stream_tampering", node.lineno, "closes or redirects a standard stream at %s" % reach, reach="import")
+            callee = dotted(node.func)
+            if callee in functions and callee not in visited:
+                visited.add(callee)
+                for sub in iter_scope(functions[callee].body):
+                    pending.append((sub, "import time through %s()" % callee))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and canon(node.func) in ("os._exit", "os.abort"):
+                add("exit_trick", node.lineno, "calls %s, which skips the test runner's own exit handling"
+                    % canon(node.func))
+            elif isinstance(node, ast.Call) and is_stream_tamper(node):
+                add("stream_tampering", node.lineno, "closes or redirects a standard stream")
 
     def _swallow(self, node, test):
         has_assert = any(self._assertion_kind(n)[0] for n in iter_scope(node.body))

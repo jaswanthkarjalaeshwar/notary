@@ -185,6 +185,13 @@ def render_markdown(report, detail="summary"):
         lines.append("## Release decision (advisory)")
         lines.append("")
         lines.append("**%s**. %s" % (_DECISION_LABEL.get(gate["decision"]), gate["statement"]))
+        if any(e.get("status") == "verified" and e.get("rule") in ("I6", "T1") for e in report.get("ledger") or []):
+            lines.append("")
+            lines.append("What verified means here: a test independent of the change passed when notary ran it, and no "
+                         "tampering was found. notary is built to catch mistakes, overclaiming and known tampering. The "
+                         "tests ran in the same process as the code under review, so it does not prove honesty against "
+                         "a determined adversary who controls that code.")
+            lines.append("")
         for reason in gate["reasons"][: (8 if detail == "summary" else 50)]:
             lines.append("* " + _cell(reason, 300))
         for ex in gate.get("exceptions", [])[: (8 if detail == "summary" else 50)]:

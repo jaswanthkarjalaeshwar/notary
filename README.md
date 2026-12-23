@@ -46,7 +46,9 @@ Each claim and each requirement ends up in one of six states.
 
 Static reading never proves behaviour. So without running tests an implementation claim tops out at `partially_verified`.
 
-Running tests is not enough either. Tests written by the same agent can lie. So a run counts as independent only when its tests existed before the change or when you reviewed them and said so with `--trusted-tests`. notary also checks that nothing in the test setup can fake a result and that the repository did not change during the run. Tests from the change itself can still show that something fails. They cannot prove that it works.
+Running tests is not enough either. Tests written by the same agent can lie. So a run counts as independent only when its tests existed before the change or when you reviewed them and said so with `--trusted-tests`. notary also looks for known ways to fake a result and checks that the repository did not change during the run. Tests from the change itself can still show that something fails. They cannot prove that it works.
+
+Here is the guarantee in plain words. notary is built to catch mistakes and overclaiming and known tampering. The tests run in the same process as the code under review. So notary cannot prove honesty against a determined adversary who controls that code. In notary a verified item means one thing. A test independent of the change passed when notary ran it and no tampering was found.
 
 A claim that "tests pass" is verified only when an independent run of the whole suite passed. Test output that someone else supplied counts for less and only when it is fresh and consistent.
 
@@ -174,7 +176,7 @@ Report security issues privately through GitHub private vulnerability reporting.
 * Static analysis covers Python and JavaScript and TypeScript only.
 * Mapping a requirement to code can be a guess based on names. The ledger says when it is.
 * A passing test proves only what it asserts.
-* Running tests written by the party under review cannot prove correctness. notary finds common tricks but not every possible one.
+* Running tests written by the party under review cannot prove correctness. notary finds known tricks but no list of patterns can rule out deliberate tampering by code that runs inside the test process.
 * notary cannot see deployments or third party systems.
 * Hashes show that inputs did not change. They do not show that the inputs were true.
 * Isolation detection reads environment signals. Anyone who controls the environment can fake them.

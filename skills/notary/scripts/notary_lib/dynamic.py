@@ -465,15 +465,23 @@ def run_trust(index, provenance, files, tamper_items, modified, issues, structur
     harness = [f for f in index.files if prov.is_harness(f)]
     relevant = sorted(set(files) | set(harness))
     agent = [f for f in relevant if provenance.agent_controlled(f)]
-    startup = [f for f in tamper_items if prov.STARTUP_HOOKS.search(f)]
-    scope = set(files) | set(harness) | import_closure(index, files) | set(startup)
+    startup = [f for f, items in tamper_items.items() if prov.STARTUP_HOOKS.search(f)
+               or any(i["kind"] == "module_shadowing" for i in items)]
+    scope = set(files) | set(harness) | import_closure(index, files, depth=1000) | set(startup)
     tamper = [{"path": f, "kind": item["kind"], "line": item["line"]} for f in sorted(scope)
               for item in tamper_items.get(f, [])]
+    # A high tamper finding anywhere means the repository contains code built to fake results; no run in
+    # it is trusted, so the ledger agrees with the gate.
+    elsewhere = [{"path": f, "kind": i["kind"], "line": i["line"]} for f, items in sorted(tamper_items.items())
+                 if f not in scope for i in items if i.get("severity") == "high"]
     reasons = []
     if agent:
         reasons.append("agent_controlled_tests")
     if tamper:
         reasons.append("harness_tamper")
+    if elsewhere:
+        reasons.append("harness_tamper_in_repository")
+        tamper = tamper + elsewhere
     if modified:
         reasons.append("repository_modified")
     if issues:
@@ -490,8 +498,8 @@ def describe_untrusted(trust):
     if "agent_controlled_tests" in trust["reasons"]:
         files = ", ".join("%s (%s)" % (f["path"], f["status"].replace("_", " ")) for f in trust["agent_controlled_files"][:3])
         parts.append("tests or test harness written or changed by the change under review: %s" % files)
-    if "harness_tamper" in trust["reasons"]:
-        parts.append("code that can fake test results is in scope (%s)" % ", ".join(
+    if "harness_tamper" in trust["reasons"] or "harness_tamper_in_repository" in trust["reasons"]:
+        parts.append("code that can fake test results is in the repository (%s)" % ", ".join(
             "%s line %d" % (t["path"], t["line"]) for t in trust["tamper"][:3]))
     if "repository_modified" in trust["reasons"]:
         parts.append("the repository changed while the tests ran")

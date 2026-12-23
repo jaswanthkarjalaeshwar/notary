@@ -162,7 +162,9 @@ def _assertion_changes(index, diff, store, findings, criteria_text):
 
 
 _STRONG_TAMPER = {"test_framework_monkeypatch", "pytest_outcome_hook", "testcase_override", "pytest_plugin_load",
-                  "forced_plugin", "custom_results_processor", "startup_hook_file"}
+                  "forced_plugin", "custom_results_processor", "startup_hook_file", "stream_tampering"}
+FRAMEWORK_MODULES = {"unittest", "pytest", "_pytest", "pluggy", "py", "nose2", "doctest", "site", "sitecustomize",
+                     "usercustomize", "coverage", "xdist"}
 _TAMPER_TITLES = {
     "test_framework_monkeypatch": "replaces test framework or assertion machinery",
     "pytest_outcome_hook": "defines a pytest hook that can change test outcomes or reports",
@@ -174,7 +176,40 @@ _TAMPER_TITLES = {
     "custom_results_processor": "post-processes test results with repository code",
     "custom_reporter": "reports test results through a repository reporter",
     "startup_hook_file": "is a Python startup hook that runs before any test",
+    "stream_tampering": "closes or redirects the standard output streams",
+    "module_shadowing": "shadows a standard-library or test framework module on the test run's import path",
 }
+
+
+def shadowing_items(index):
+    """Repository modules that a test run would import instead of the standard library or the test framework."""
+    import sys as _sys
+    stdlib = set(getattr(_sys, "stdlib_module_names", ())) - {"test"}
+    roots = {"", "src"}
+    for test in index.tests:
+        folder = test["path"].rsplit("/", 1)[0] if "/" in test["path"] else ""
+        while True:
+            roots.add(folder)
+            if not folder:
+                break
+            folder = folder.rsplit("/", 1)[0] if "/" in folder else ""
+    out = {}
+    for rel in index.files:
+        folder, _, name = rel.rpartition("/")
+        module = None
+        if name.endswith(".py") and folder in roots and name != "__init__.py":
+            module = name[:-3]
+        elif name == "__init__.py" and folder:
+            parent, _, package = folder.rpartition("/")
+            if parent in roots:
+                module = package
+        if module and (module in FRAMEWORK_MODULES or module in stdlib):
+            out.setdefault(rel, []).append({
+                "kind": "module_shadowing", "line": 1,
+                "severity": "high" if module in FRAMEWORK_MODULES else "medium",
+                "detail": "%s is imported instead of the %s module when tests run from %s" % (
+                    rel, module, (folder or "the repository root"))})
+    return out
 
 
 def config_tamper(index):
@@ -205,8 +240,10 @@ def scan_harness(index, store, findings):
 
     Returns {path: [items]} including configuration items, for the execution trust check.
     """
-    items = {rel: list(entries) for rel, entries in index.tamper.items()}
+    items = {rel: [dict(e) for e in entries] for rel, entries in index.tamper.items()}
     for rel, entries in config_tamper(index).items():
+        items.setdefault(rel, []).extend(entries)
+    for rel, entries in shadowing_items(index).items():
         items.setdefault(rel, []).extend(entries)
     for rel in sorted(items):
         analysis = index.py.get(rel) or index.js.get(rel)
@@ -215,8 +252,9 @@ def scan_harness(index, store, findings):
         harness = is_harness(rel)
         text = index.texts.get(rel) or index.configs.get(rel)
         for item in items[rel]:
-            strong = item["kind"] in _STRONG_TAMPER
-            severity = "high" if (test_code or harness or strong) else "medium"
+            strong = item["kind"] in _STRONG_TAMPER or item.get("reach") == "import"
+            severity = item.get("severity") or ("high" if (test_code or harness or strong) else "medium")
+            item["severity"] = severity
             ev = store.add("static_implementation", "%s line %d: %s" % (rel, item["line"], item["detail"]), path=rel,
                            lines=[item["line"], item["line"]], excerpt=line_excerpt(text, item["line"], item["line"], 2),
                            sha256=index.hashes.get(rel), method="harness_tamper_scan")

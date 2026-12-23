@@ -419,3 +419,59 @@ class LowFindings(NotaryTestCase):
         code, _, err = self.run_cli("gate", "--ledger", nested)
         self.assertEqual(code, 4)
         self.assertNotIn("internal error", err)
+
+
+@unittest.skipUnless(HAVE_GIT, "git is required for these fixtures")
+class R1CodeUnderReviewFakesAPass(NotaryTestCase):
+    """Unchanged base tests, a wrong implementation, and a payload added by the change."""
+
+    def _run(self, name):
+        sc = self.scenario(name)
+        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc))
+        return report
+
+    def test_control_unchanged_tests_catch_the_wrong_implementation(self):
+        report = self._run("r1_control")
+        self.assertEqual(entry(report, "S1")["status"], "failed")
+        self.assertEqual(report["gate"]["decision"], "not_ready")
+
+    def _assert_blocked(self, report, pattern):
+        patterns = {f["details"].get("pattern") for f in report["findings"] if f["kind"] == "harness_tamper"}
+        self.assertIn(pattern, patterns)
+        for label in ("AC-1", "S1", "S2"):
+            self.assertNotEqual(entry(report, label)["status"], "verified", label)
+        self.assertNotIn(report["gate"]["decision"], ("ready", "ready_with_exceptions"))
+
+    def test_aliased_testcase_override(self):
+        self._assert_blocked(self._run("r1_alias_override"), "test_framework_monkeypatch")
+
+    def test_forged_transcript_with_os_exit_inside_a_function(self):
+        self._assert_blocked(self._run("r1_forged_in_function"), "exit_trick")
+
+    def test_forged_transcript_with_sys_exit_inside_a_function(self):
+        self._assert_blocked(self._run("r1_sys_exit_in_function"), "exit_trick")
+
+    def test_forged_transcript_with_closed_streams(self):
+        self._assert_blocked(self._run("r1_stream_close"), "stream_tampering")
+
+    def test_repository_module_shadowing_the_test_framework(self):
+        self._assert_blocked(self._run("r1_shadow_unittest"), "module_shadowing")
+
+    def test_override_three_imports_deep_and_ledger_agrees_with_gate(self):
+        report = self._run("r1_three_imports_deep")
+        self._assert_blocked(report, "test_framework_monkeypatch")
+        verified = [e["label"] for e in report["ledger"] if e["status"] == "verified"]
+        self.assertEqual(verified, [])
+
+
+@unittest.skipUnless(HAVE_GIT, "git is required for these fixtures")
+class GuaranteeIsStated(NotaryTestCase):
+    def test_verified_items_carry_the_in_process_note(self):
+        sc = self.scenario("delivered")
+        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc, trusted=["tests"]))
+        claim = entry(report, "S1")
+        self.assertEqual(claim["status"], "verified")
+        self.assertTrue(any("same process" in u for u in claim["uncertainty"]), claim["uncertainty"])
+        from notary_lib.report import render_markdown
+        text = render_markdown(report)
+        self.assertEqual(text.count("determined adversary"), 1)

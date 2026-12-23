@@ -32,7 +32,7 @@ Each run gets a trust verdict (`dynamic.runs[].trust`). A run is independent onl
 
 To get independent results either run tests that existed before the change (pass `--base` so notary can compare them with git's objects) or review the new tests and vouch for them with `--trusted-tests PATH` (repeatable; a file or folder inside the repository). Vouching never overrides the tamper scan.
 
-Running tests written by the party under review cannot prove correctness. The tamper scan catches common tricks, not every possible one.
+Running tests written by the party under review cannot prove correctness. Even trusted tests run in the same process as the code under review, which can still interfere with them in ways no pattern list can rule out. notary is built to catch mistakes, overclaiming and known tampering; it does not prove honesty against a determined adversary who controls the code being tested. "verified" means: a test independent of the change passed when notary ran it, and no tampering was found.
 
 ## Results
 

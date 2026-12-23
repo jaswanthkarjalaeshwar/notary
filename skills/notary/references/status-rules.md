@@ -41,10 +41,12 @@ Explicit trace (needed for I6): the item names the file or symbol, or a criterio
 
 ## Independent runs
 
+What a verified status guarantees: a test independent of the change passed when notary ran it, and no tampering was found. notary is built to catch mistakes, overclaiming and known tampering. Tests run in the same process as the code under review, so no pattern list can rule out deliberate tampering by a determined adversary who controls that code; every item verified this way carries that note in its uncertainty.
+
 A run's results can verify claims only when all of these hold. Otherwise its passes count as `passed_untrusted` and cap claims at partially_verified; its failures still count.
 
 * No test file in the run's scope and no harness file (`conftest.py`, test `__init__.py`, pytest, tox, setup.cfg and pyproject configuration, `sitecustomize.py`, `.pth` files, `package.json`, jest or vitest configuration) is agent-controlled. A file is agent-controlled when it was added or changed relative to the `--base` revision (compared from git objects by notary) or when no base was observed, unless the user vouched for it with `--trusted-tests PATH`.
-* No tamper pattern is in scope: assignments to unittest or pytest machinery, outcome-changing pytest hooks or forced plugins, overrides of unittest internals or built-in assertions, exit calls in tests or at import time, text that imitates runner output, startup hook files. These are high findings.
+* No tamper pattern is in scope: assignments to unittest or pytest machinery (also through import aliases and simple assignments), outcome-changing pytest hooks or forced plugins, overrides of unittest internals or built-in assertions, exit calls and closed or redirected standard streams in tests or reachable at import time (also through functions called at module level), text that imitates runner output (also assembled from pieces), startup hook files, and repository modules that shadow the standard library or the test framework on the test run's import path. The scope is the whole import closure of the tests, and a high tamper finding anywhere in the repository makes every run untrusted.
 * The repository did not change while the run executed.
 * The results are consistent (counts, duplicate cases, structured file and console agree), and a runner that was asked for a structured results file wrote one.
 

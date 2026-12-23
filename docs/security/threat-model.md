@@ -36,8 +36,9 @@ The implementation agent is assumed to be possibly wrong and possibly adversaria
 
 ## Residual risks
 
-* Running tests written by the party under review cannot prove correctness. notary refuses to count their passes as verification, but a user who vouches for tests with `--trusted-tests` takes on that review. The tamper scan finds common tricks, not every possible one.
-* Code under test that is unchanged in name but changed in behaviour can still subvert a trusted test at run time (for example by patching the test framework from an imported module); the tamper scan covers modules the tests import two levels deep and is pattern based.
+* The guarantee is limited by design. notary is built to catch mistakes, overclaiming and known tampering. Tests run in the same process as the code under review, so that code can interfere with them in ways no pattern list can rule out; notary does not prove honesty against a determined adversary who controls the code being tested. "verified" means a test independent of the change passed when notary ran it and no tampering was found, and every such item says so.
+* Running tests written by the party under review cannot prove correctness. notary refuses to count their passes as verification, but a user who vouches for tests with `--trusted-tests` takes on that review.
+* The tamper scan follows the whole import closure of the tests, resolves import aliases and follows module-level calls, but it is pattern based.
 
 * Detection of instruction-like text is heuristic and multilingual coverage is partial. Prompt injection is not solved; the control is that notary cannot act on content.
 * `--accept-host-execution` runs user-approved tests with the user's permissions. The preflight can be evaded by obfuscated code.
