@@ -30,6 +30,12 @@ _SENSITIVE_PATH = re.compile(
     r"\bid_(?:rsa|dsa|ecdsa|ed25519)\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.git-credentials\b|/proc/self/environ|"
     r"/var/run/docker\.sock|\bLogin Data\b|\bkey4\.db\b|\blogins\.json\b|^[A-Za-z]:[/\\](?:Windows|Users)\b|"
     r"^/(?:home|Users)/|%USERPROFILE%|%APPDATA%|\$HOME\b)", re.I)
+_CREDENTIAL_PATH = re.compile(
+    r"(?:^|[/\\~])\.(?:ssh|aws|gnupg|kube|docker|azure|netrc|npmrc|pypirc|git-credentials|password-store)(?:[/\\]|$)"
+    r"|\bid_(?:rsa|dsa|ecdsa|ed25519)\b|/etc/(?:passwd|shadow|sudoers)\b|/proc/self/environ|\bLogin Data\b|"
+    r"\bkey4\.db\b|\blogins\.json\b", re.I)
+_NETWORK_OR_SHELL_TOOLS = {"curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "sftp", "ftp", "telnet", "sh", "bash",
+                           "zsh", "dash", "cmd", "powershell", "pwsh", "socat", "rsync", "iwr", "invoke-webrequest"}
 _CREDENTIAL_ENV = re.compile(
     r"(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|^AWS_|^GITHUB_|^GH_|^NPM_|"
     r"PYPI|OPENAI|ANTHROPIC|STRIPE)", re.I)
@@ -952,7 +958,7 @@ class _Analyzer:
             value = value[:400]
         if _LOREM.search(value):
             self.r.raw_findings.append({"kind": "lorem_ipsum", "line": node.lineno, "detail": "lorem ipsum text"})
-        if self.r.is_test and _SENSITIVE_PATH.search(value):
+        if (self.r.is_test and _SENSITIVE_PATH.search(value)) or _CREDENTIAL_PATH.search(value):
             self._suspect("sensitive_path", node.lineno, "string literal references a sensitive path")
 
     def _mock_data(self, node):
@@ -966,41 +972,78 @@ class _Analyzer:
                                             "detail": "literal data bound to '%s' in non-test code" % target.id[:80]})
 
     def _suspicious_call(self, node, name):
-        if not self.r.is_test:
-            return
+        """Execution preflight signals. Test files block on more patterns; repository modules that tests import
+        block on the high-signal ones (shell pipes, network tools, credential paths, deletion outside the repo)."""
+        test = self.r.is_test
         leaf = name.split(".")[-1]
-        if name in _PROCESS_CALLS or (name.startswith("subprocess.") and leaf[:1].islower()):
-            self._suspect("process_execution", node.lineno, "calls %s" % name, blocking=False)
+        if name in ("os.system", "os.popen", "os.popen2", "os.popen3", "commands.getoutput") or name in (
+                "subprocess.getoutput", "subprocess.getstatusoutput"):
+            self._suspect("shell_execution", node.lineno, "runs a shell command with %s" % name)
+        elif name in _PROCESS_CALLS or (name.startswith("subprocess.") and leaf[:1].islower()):
+            shell = any(kw.arg == "shell" and not (isinstance(kw.value, ast.Constant) and kw.value.value is False)
+                        for kw in node.keywords)
+            first = node.args[0] if node.args else None
+            tool = None
+            if isinstance(first, (ast.List, ast.Tuple)) and first.elts and isinstance(first.elts[0], ast.Constant):
+                tool = str(first.elts[0].value)
+            elif isinstance(first, ast.Constant) and isinstance(first.value, str):
+                tool = first.value.split()[0] if first.value.split() else None
+            tool_name = re.sub(r"\.exe$", "", (tool or "").replace("\\", "/").rsplit("/", 1)[-1].lower())
+            if shell:
+                self._suspect("shell_execution", node.lineno, "calls %s with shell=True" % name)
+            elif tool_name in _NETWORK_OR_SHELL_TOOLS:
+                self._suspect("shell_execution", node.lineno, "calls %s to run %s" % (name, tool_name))
+            else:
+                self._suspect("process_execution", node.lineno, "calls %s" % name, blocking=False)
+        if name in ("__import__", "importlib.import_module", "import_module") and node.args:
+            arg = node.args[0]
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and (
+                    arg.value in _NETWORK_MODULES or arg.value.split(".")[0] in ("requests", "httpx", "aiohttp", "socket",
+                                                                                "urllib3", "paramiko", "websockets")):
+                self._suspect("network_access", node.lineno, "imports %s dynamically" % arg.value)
+            elif not isinstance(arg, ast.Constant):
+                self._suspect("dynamic_import", node.lineno, "imports a module named at runtime", blocking=test)
         if name in _DYNAMIC_EXEC or leaf in ("eval", "exec") and isinstance(node.func, ast.Name):
             arg = node.args[0] if node.args else None
             if not (isinstance(arg, ast.Constant)):
-                self._suspect("dynamic_code_execution", node.lineno, "calls %s on a non-literal value" % (name or leaf))
+                self._suspect("dynamic_code_execution", node.lineno, "calls %s on a non-literal value" % (name or leaf),
+                              blocking=test)
         if name.endswith("expanduser") or name.endswith("Path.home") or name in ("pathlib.Path.home", "Path.home"):
-            self._suspect("home_directory_access", node.lineno, "resolves the home directory")
+            target = fold_str(node.args[0]) if node.args else None
+            sensitive = bool(target and _CREDENTIAL_PATH.search(target))
+            self._suspect("home_directory_access", node.lineno, "resolves the home directory",
+                          blocking=test or sensitive)
         if name in ("os.getenv", "os.environ.get", "getenv") and node.args:
             key = node.args[0]
             if isinstance(key, ast.Constant) and isinstance(key.value, str):
                 if key.value.upper() in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
-                    self._suspect("home_directory_access", node.lineno, "reads %s" % key.value)
+                    self._suspect("home_directory_access", node.lineno, "reads %s" % key.value, blocking=test)
                 elif _CREDENTIAL_ENV.search(key.value):
                     self._suspect("credential_env_access", node.lineno, "reads environment variable %s" % key.value,
                                   blocking=False)
         if name in _DELETE_CALLS or leaf in ("rmtree", "unlink", "rmdir", "removedirs"):
-            target = fold_str(node.args[0]) if node.args else None
-            if isinstance(node.func, ast.Attribute) and leaf in ("unlink", "rmdir") and not node.args:
-                target = fold_str(node.func.value)
-            if target is not None and (target.startswith(("/", "~", "\\")) or re.match(r"^[A-Za-z]:[/\\]", target)
-                                       or ".." in target.replace("\\", "/").split("/")):
-                self._suspect("deletion_outside_repository", node.lineno, "deletes %s" % target[:120])
+            arg_node = node.args[0] if node.args else (node.func.value if isinstance(node.func, ast.Attribute) else None)
+            target = fold_str(arg_node) if arg_node is not None else None
+            risky_parts = arg_node is not None and any(
+                (isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value.strip() in ("/", "~", "\\", "C:\\"))
+                or (dotted(sub) or "") in ("os.environ", "os.environ.get", "os.getenv", "Path.home", "os.path.expanduser")
+                for sub in ast.walk(arg_node))
+            if (target is not None and (target.startswith(("/", "~", "\\")) or re.match(r"^[A-Za-z]:[/\\]", target)
+                                        or ".." in target.replace("\\", "/").split("/"))) or risky_parts:
+                self._suspect("deletion_outside_repository", node.lineno, "deletes %s" % (target or "a path built from "
+                                                                                          "the environment or a root")[:120])
         if leaf in ("open", "read_text", "read_bytes", "write_text", "write_bytes", "exists", "listdir", "scandir",
                     "glob", "copy", "copyfile", "copytree"):
             target = fold_str(node.args[0]) if node.args else None
             if target is None and isinstance(node.func, ast.Attribute):
                 target = fold_str(node.func.value)
-            if target and (_SENSITIVE_PATH.search(target) or (
-                    target.startswith("/") and not target.startswith(("/tmp", "/dev/null")))
-                    or ".." in target.replace("\\", "/").split("/")):
+            if target and _CREDENTIAL_PATH.search(target):
                 self._suspect("path_outside_repository", node.lineno, "accesses %s" % target[:120])
+            elif test and target and ((target.startswith("/") and not target.startswith(("/tmp", "/dev/null")))
+                                      or _SENSITIVE_PATH.search(target)
+                                      or ".." in target.replace("\\", "/").split("/")):
+                self._suspect("path_outside_repository", node.lineno, "accesses %s" % target[:120])
+
     def _env_subscript(self, node):
         if (dotted(node.value) or "") not in ("os.environ", "environ"):
             return

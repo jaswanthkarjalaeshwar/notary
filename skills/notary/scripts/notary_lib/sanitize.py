@@ -18,36 +18,60 @@ _BIDI = re.compile("[‪-‮⁦-⁩]")
 _ZERO_WIDTH = re.compile("[​-‍⁠﻿]")
 _TAGS = re.compile("[\U000e0000-\U000e007f]")
 
+# Redaction rules shared with the shockwave project (MIT). Provider tokens may be glued to a name
+# (MY_TOKEN_ghp_...), so they use a lookbehind that rejects only alphanumerics, not underscores.
+_NAME = (r"[A-Za-z0-9_\-]*?(?:password|passwd|pwd|passphrase|secret(?!ar)|token(?!i[sz])|api[_\-]?key|apikey|access[_\-]?key|"
+         r"private[_\-]?key|client[_\-]?secret|credential|auth[_\-]?key|signing[_\-]?key|encryption[_\-]?key|"
+         r"session[_\-]?key)[A-Za-z0-9_\-]*")
+_VALUE_CHARS = r"A-Za-z0-9_\-+/=.:@%!*~^$"
+_NOT_SECRET = {"bearer", "basic", "none", "null", "nil", "true", "false", "string", "str", "required", "optional",
+               "undefined", "secret", "token", "password", "redacted", "xxx", "***", "..."}
+_P = r"(?<![A-Za-z0-9])"
 _SECRET_PATTERNS = [
-    ("pem_private_key", re.compile(
-        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)")),
-    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b")),
-    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b")),
-    ("slack_token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b")),
-    ("stripe_live_key", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{16,}\b")),
-    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b")),
-    ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}\b")),
-    ("openai_key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}\b")),
-    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b")),
-    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/\-]{16,}=*")),
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)")),
+    ("aws_access_key", re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])")),
+    ("github_token", re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})")),
+    ("slack_token", re.compile(r"xox[abprsoe]-[A-Za-z0-9-]{10,}")),
+    ("stripe_key", re.compile(r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}")),
+    ("google_api_key", re.compile(r"AIza[0-9A-Za-z_\-]{30,}")),
+    ("npm_token", re.compile(r"npm_[A-Za-z0-9]{36}")),
+    ("gitlab_token", re.compile(r"gl(?:pat|dt|rt|ptt|cbt|imt|oas)-[A-Za-z0-9_\-]{20,}")),
+    ("huggingface_token", re.compile(r"hf_[A-Za-z0-9]{30,}")),
+    ("sendgrid_key", re.compile(r"SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{16,}")),
+    ("pypi_token", re.compile(r"pypi-AgE[A-Za-z0-9_\-]{50,}")),
+    ("shopify_token", re.compile(r"shp(?:at|ss|ca|pa)_[a-fA-F0-9]{32}")),
+    ("digitalocean_token", re.compile(r"do[por]_v1_[a-f0-9]{64}")),
+    ("anthropic_key", re.compile(r"sk-ant-[A-Za-z0-9_\-]{16,}")),
+    ("openai_key", re.compile(r"sk-(?:proj-)?[A-Za-z0-9_\-]{20,}")),
+    ("jwt", re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")),
+    ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{16,}")),
+    ("url_credentials", re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://)[^/\s:@'\"]{1,64}:[^/\s@'\"]{1,128}@")),
+    ("basic_auth", re.compile(r"(?i)\b(basic\s+)(?=[A-Za-z0-9+/]*[0-9+/=])[A-Za-z0-9+/]{8,}={0,2}")),
+    ("slack_webhook", re.compile(r"(?i)(https://hooks\.slack\.com/(?:services|workflows|triggers)/)[A-Za-z0-9/_\-]+")),
+    ("discord_webhook", re.compile(r"(?i)(https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/)[0-9]+/[A-Za-z0-9_\-]+")),
+    ("url_secret_param", re.compile(r"(?i)([?&](?:token|access_token|auth|key|api_key|apikey|secret|sig|signature|"
+                                    r"password|pwd)=)[^&\s'\"#]+")),
+    ("aws_secret_key", re.compile(r"(?i)(aws.{0,30}?(?:secret|private).{0,30}?['\"=:\s])([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])")),
+    # NAME = "value", "name": "value", name: str = "value"
+    ("assignment_quoted", re.compile(
+        r"(?i)(?<![A-Za-z0-9])([\"']?" + _NAME + r"[\"']?\s*(?::\s*[A-Za-z_][\w\[\]., ]{0,60}?)?\s*(?:=|:|=>|:=)\s*)"
+        r"([\"'`])((?:(?!\2)[^\n]){1,500})\2")),
+    # .env, YAML and similar lines: NAME=value or NAME: value (unquoted)
+    ("assignment_line", re.compile(
+        r"(?im)^([ \t]*(?:export[ \t]+|ENV[ \t]+|-[ \t]+)?[\"']?" + _NAME + r"[\"']?)([ \t]*=[ \t]*|:[ \t]+)"
+        r"(?![\d.]+[ \t]*(?:#|$))(?![\[{(\"'])([^\s#(\[\"'][^#\n(\[\"']*?)[ \t]*(?=#|$)")),
+    # keyword arguments and inline pairs whose value has a digit or symbol: f(password=hunter2), A=B C=D
+    ("assignment_kwarg", re.compile(
+        r"(?i)((?:^|[(,\s;])" + _NAME + r")(=)(?![\d.]+(?:[,)\s;]|$))([" + _VALUE_CHARS + r"]*[\d+/=@%!*~^$][" +
+        _VALUE_CHARS + r"]*)(?=[,)\s;]|$)")),
 ]
-_URL_CREDS = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.\-]{1,15}://)([^/\s:@]{1,128}):([^/\s@]{1,256})@")
-_ASSIGNMENT = re.compile(
-    r"(?i)\b((?:[A-Za-z0-9]+[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
-    r"client[_-]?secret|private[_-]?key))\b(\s*[:=]\s*)(['\"]?)([^\s'\"]{6,})(\3)")
-
-
-def _looks_secret(value: str, quoted: bool) -> bool:
-    """A value bound to a secret-like key that is not ordinary prose."""
-    if value.startswith("[REDACTED"):
-        return False
-    if quoted:
-        return True
-    has_digit = any(c.isdigit() for c in value)
-    has_symbol = any(c in "-_/+=.$!@#%^&*" for c in value)
-    has_upper = any(c.isupper() for c in value[1:])
-    return has_digit or has_symbol or has_upper
+_SENSITIVE_WORD = re.compile(
+    r"(?i)(passw(?:or)?d|passphrase|secret(?!ar)|token(?!i[sz])|api[_\-]?key|apikey|access[_\-]?key|private[_\-]?key|"
+    r"credential|authorization|auth[_\-]?(?:key|token|header)|signing[_\-]?key|encryption[_\-]?key|webhook|"
+    r"(?<![a-z])pwd?(?![a-z]))")
+_LITERAL = re.compile(r"(\"|'|`)((?:\\.|(?!\1)[^\\\n])*)\1")
+_CODE_REFERENCE = re.compile(r"^[A-Za-z_][\w.:/\\-]*(?:\(\))?$")
+_RANDOM_RUN = re.compile(r"(?=[A-Za-z0-9]*\d)(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{12,}")
 
 _INSTRUCTION_PATTERNS = [
     ("ignore_previous", re.compile(
@@ -101,26 +125,66 @@ def has_hidden_characters(text: str) -> bool:
     return bool(_BIDI.search(text) or _ZERO_WIDTH.search(text) or _TAGS.search(text))
 
 
+def _keep(value):
+    return value.strip().lower() in _NOT_SECRET or not value.strip()
+
+
+def _redact_named_lines(text):
+    """A line that names a secret has every other string literal of six or more characters masked."""
+    count = 0
+    lines = text.split("\n")
+    for i, line in enumerate(lines):
+        if not _SENSITIVE_WORD.search(line):
+            continue
+
+        def repl(m):
+            nonlocal count
+            body = m.group(2)
+            if len(body) < 6 or _SENSITIVE_WORD.search(body) or _keep(body) or "[REDACTED" in body:
+                return m.group(0)
+            if m.group(1) == "`" and _CODE_REFERENCE.match(body) and not _RANDOM_RUN.search(body):
+                return m.group(0)  # a code reference in prose, such as `is_expired` or `app/reset.py`
+            count += 1
+            return m.group(1) + "[REDACTED]" + m.group(1)
+        lines[i] = _LITERAL.sub(repl, line)
+    return "\n".join(lines), count
+
+
 def redact(text: str):
     """Return (redacted_text, number_of_redactions)."""
     count = 0
     for name, pattern in _SECRET_PATTERNS:
-        text, n = pattern.subn("[REDACTED:%s]" % name, text)
+        if name == "assignment_quoted":
+            def repl(m):
+                if _keep(m.group(3)) or "[REDACTED" in m.group(3):
+                    return m.group(0)
+                return m.group(1) + m.group(2) + "[REDACTED]" + m.group(2)
+        elif name == "assignment_line":
+            def repl(m):
+                if _keep(m.group(3)) or "[REDACTED" in m.group(3):
+                    return m.group(0)
+                return m.group(1) + m.group(2) + "[REDACTED]"
+        elif name == "assignment_kwarg":
+            def repl(m):
+                if "[REDACTED" in m.group(3):
+                    return m.group(0)
+                return m.group(1) + m.group(2) + "[REDACTED]"
+        elif name == "url_credentials":
+            def repl(m):
+                return m.group(1) + "[REDACTED]@"
+        elif name == "aws_secret_key":
+            def repl(m):
+                return m.group(1) + "[REDACTED:aws_secret_key]"
+        elif name in ("basic_auth", "slack_webhook", "discord_webhook", "url_secret_param"):
+            def repl(m):
+                return m.group(1) + "[REDACTED]"
+        else:
+            def repl(m, _name=name):
+                return "[REDACTED:" + _name + "]"
+        text, n = pattern.subn(repl, text)
         count += n
-    text, n = _URL_CREDS.subn(lambda m: m.group(1) + "[REDACTED]@", text)
-    count += n
-
-    hits = [0]
-
-    def _assign(match):
-        if not _looks_secret(match.group(4), bool(match.group(3))):
-            return match.group(0)
-        hits[0] += 1
-        return match.group(1) + match.group(2) + match.group(3) + "[REDACTED]" + match.group(5)
-
-    text = _ASSIGNMENT.sub(_assign, text)
-    count += hits[0]
-    return text, count
+    text, n = _redact_named_lines(text)
+    return text, count + n
 
 
 def sanitize(text, limit: int = EXCERPT_LIMIT):

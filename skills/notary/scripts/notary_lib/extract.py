@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 
-from .sanitize import clean_line
+from .sanitize import clean_line, strip_controls
 
 MAX_ITEMS = 2000
 MAX_ITEM_CHARS = 4000
@@ -40,7 +40,7 @@ _COMPOUND_SPLIT = re.compile(
 
 _RFC_UPPER = re.compile(r"\b(MUST NOT|MUST|SHALL NOT|SHALL|SHOULD NOT|SHOULD|REQUIRED|NOT RECOMMENDED|RECOMMENDED|MAY|OPTIONAL)\b")
 _RFC_LOWER = re.compile(r"\b(must not|must|shall not|shall|should not|should|is required to|are required to|"
-                        r"cannot|can not|must never|should never|never)\b", re.I)
+                        r"cannot|can not|must never|should never|never|no longer)\b", re.I)
 
 _TYPE_RULES = [
     ("tests_pass", re.compile(
@@ -189,7 +189,7 @@ def modality(text: str):
     lower = _RFC_LOWER.search(text)
     if lower:
         word = lower.group(1).lower()
-        if word in ("must not", "shall not", "cannot", "can not", "must never", "never"):
+        if word in ("must not", "shall not", "cannot", "can not", "must never", "never", "no longer"):
             return "must_not", False
         if word in ("should not", "should never"):
             return "should_not", False
@@ -486,9 +486,12 @@ def build_entries(text: str, source: str):
 def _make_entry(item: Item, part: str, source: str, prefix: str, counters):
     counters[prefix] = counters.get(prefix, 0) + 1
     text = clean_line(part, 400)
-    claim_type = classify(text)
-    mod, rfc = modality(text)
-    refs = references(text)
+    raw = strip_controls(part)[:400]
+    claim_type = classify(raw)
+    mod, rfc = modality(raw)
+    # References come from the unredacted text (redaction must not hide a file or symbol name);
+    # each reference is sanitized on its own before it is stored.
+    refs = _clean_refs(references(raw))
     expected_absent = []
     rename = _RENAME.search(text)
     if rename:
@@ -529,6 +532,31 @@ def _make_entry(item: Item, part: str, source: str, prefix: str, counters):
     return entry
 
 
+_EXACT_VALUE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(ms|milliseconds?|seconds?|secs?|s|minutes?|mins?|hours?|days?|"
+                         r"%|percent|kb|mb|gb|characters?|chars?|attempts?|retries|items?|users?|requests?)\b", re.I)
+
+
+def exact_values(text: str):
+    """Numbers with units that are not part of a bound (at least, at most, under, ...)."""
+    bounded = {m.start(1) for m in _BOUND_UPPER.finditer(text)} | {m.start(1) for m in _BOUND_LOWER.finditer(text)}
+    out = []
+    for m in _EXACT_VALUE.finditer(text):
+        if m.start(1) not in bounded:
+            unit = m.group(2).lower().rstrip("s") or "s"
+            out.append((float(m.group(1)), unit))
+    return out
+
+
+def _clean_refs(refs):
+    out = {}
+    for key, values in refs.items():
+        if key == "routes":
+            out[key] = [{"method": r["method"], "path": clean_line(r["path"], 200)} for r in values]
+        else:
+            out[key] = [clean_line(v, 200) for v in values]
+    return out
+
+
 def find_contradictions(criteria):
     """Pairs of criteria that contradict each other (deterministic heuristics)."""
     found = []
@@ -547,12 +575,19 @@ def find_contradictions(criteria):
             inter = ta & tb
             union = ta | tb
             jaccard = len(inter) / len(union) if union else 0.0
-            ma, mb = a.get("modality"), b.get("modality")
+            # A plain statement in a criteria document is a requirement: treat it like "must".
+            ma, mb = a.get("modality") or "must", b.get("modality") or "must"
             polar = {("must", "must_not"), ("must_not", "must"), ("should", "should_not"), ("should_not", "should"),
                      ("must", "should_not"), ("should_not", "must"), ("must_not", "should"), ("should", "must_not")}
             if (ma, mb) in polar and jaccard >= 0.7:
                 found.append({"a": a["label"], "b": b["label"], "kind": "opposite_modality",
                               "shared_terms": sorted(inter)})
+                continue
+            va, vb = exact_values(a["text"]), exact_values(b["text"])
+            if len(va) == 1 and len(vb) == 1 and va[0][1] == vb[0][1] and va[0][0] != vb[0][0] and jaccard >= 0.8 \
+                    and ma == mb:
+                found.append({"a": a["label"], "b": b["label"], "kind": "conflicting_values", "shared_terms": sorted(inter),
+                              "detail": "%g versus %g %s" % (va[0][0], vb[0][0], va[0][1])})
                 continue
             if len(inter) >= 2 and jaccard >= 0.5:
                 for ba in a.get("numeric_bounds", []):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import platform
 import sys
 
@@ -98,8 +99,14 @@ def build_parser():
 
     p = sub.add_parser("gate", help="recompute the advisory release decision from a ledger")
     p.add_argument("--ledger", required=True, help="verify JSON report")
+    p.add_argument("--manifest", help="manifest written for this ledger (notary manifest)")
+    p.add_argument("--repo", help="repository the ledger describes; its fingerprint must match")
     p.add_argument("--policy", help="policy file (default assets/policies/default.json)")
     p.add_argument("--strict", action="store_true", help="exit 1 for ready_with_exceptions too")
+    p.add_argument("--allow-broad-root", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--max-files", type=int, default=20000, help=argparse.SUPPRESS)
+    p.add_argument("--max-file-bytes", type=int, default=2 * MB, help=argparse.SUPPRESS)
+    p.add_argument("--max-total-bytes", type=int, default=200 * MB, help=argparse.SUPPRESS)
     _common(p)
 
     p = sub.add_parser("manifest", help="write a sanitized reproducibility manifest from a ledger")
@@ -159,6 +166,10 @@ def _emit(args, report_dict, schema_name="report.schema.json"):
         report_dict.setdefault("warnings", []).append(
             {"code": "schema_self_check_failed", "message": "; ".join(errors[:3])})
     json_text = to_json(report_dict)
+    for path in (getattr(args, "json_out", None), getattr(args, "md_out", None)):
+        if path and os.path.lexists(path) and not args.overwrite:
+            raise UsageError("refusing to overwrite existing file: %s" % path,
+                             "pass --overwrite to replace it, or choose another path; nothing was written")
     if getattr(args, "json_out", None):
         write_output(args.json_out, json_text, args.overwrite)
     md_text = None
@@ -222,16 +233,67 @@ def _load_ledger_report(args, report, path, kind="ledger"):
     return data, raw
 
 
+_FINGERPRINT_KEYS = ("kind", "head", "tracked_diff_sha256", "untracked_list_sha256", "content_sha256")
+
+
+def _check_ledger(args, report, ledger, raw):
+    """Confirm that a supplied ledger matches its manifest and the repository. Returns (ok, checks)."""
+    checks = []
+    if not (args.manifest and args.repo):
+        checks.append("not checked: pass --manifest and --repo to confirm the ledger hash and repository fingerprint")
+        return False, checks
+    data = read_input_file(args.manifest, args.max_input_bytes, "manifest")
+    report.add_input("ledger", args.manifest, data, "untrusted_report")
+    try:
+        manifest = json.loads(decode_text(data))
+    except (ValueError, RecursionError) as exc:
+        raise UsageError("manifest is not valid JSON: %s" % str(exc)[:120])
+    errors = validate(manifest, load_schema("manifest.schema.json")) if isinstance(manifest, dict) else ["not an object"]
+    if errors:
+        checks.append("manifest does not match its schema: %s" % errors[0])
+        return False, checks
+    ok = True
+    if manifest["source_ledger"].get("sha256") != sha256_bytes(raw):
+        checks.append("the ledger file's sha256 differs from the one recorded in the manifest")
+        ok = False
+    ledger_inputs = sorted((i["id"], i["sha256"]) for i in ledger.get("inputs", []))
+    manifest_inputs = sorted((i["id"], i["sha256"]) for i in manifest.get("artifacts", []))
+    if ledger_inputs != manifest_inputs:
+        checks.append("the ledger's input hashes differ from the manifest's")
+        ok = False
+    from .verify import Workspace
+    probe = Report("gate", report.ctx)
+    ws = Workspace(args, probe)
+    try:
+        ws.build_index()
+        current = ws.fingerprint or {}
+    finally:
+        ws.close()
+    recorded = ledger.get("repo_fingerprint") or {}
+    for key in _FINGERPRINT_KEYS:
+        if recorded.get(key) != current.get(key) or (manifest.get("repo_fingerprint") or {}).get(key) != current.get(key):
+            checks.append("repository fingerprint field %s does not match the repository now" % key)
+            ok = False
+    if ok:
+        checks.append("ledger hash, input hashes and repository fingerprint match")
+    return ok, checks
+
+
 def cmd_gate(args, ctx):
     report = Report("gate", ctx)
     report.mode = "restricted"
-    ledger, _ = _load_ledger_report(args, report, args.ledger)
+    ledger, raw = _load_ledger_report(args, report, args.ledger)
     policy, ref = gate.load_policy(args.policy)
     if args.policy:
         with open(args.policy, "rb") as handle:
             report.add_input("policy", args.policy, handle.read(65537), "user_supplied")
+    verified, checks = _check_ledger(args, report, ledger, raw)
+    report.sections["ledger_check"] = {"verified": verified, "checks": checks}
+    if not verified:
+        report.security_event("ledger_unverified", "; ".join(checks)[:300], "decision_capped", key="unverified")
     evidence = {e["id"]: e for e in ledger.get("evidence", [])}
-    decision = gate.decide(ledger["ledger"], ledger.get("findings", []), ledger.get("security_events", []), policy, ref, evidence)
+    decision = gate.decide(ledger["ledger"], ledger.get("findings", []), ledger.get("security_events", []), policy, ref,
+                           evidence, ledger_verified=verified)
     if decision["inconsistent_entries"]:
         report.security_event("ledger_inconsistent", "%d ledger entries are not backed by the ledger's own evidence" %
                               len(decision["inconsistent_entries"]), "treated_as_untested", key="inconsistent")

@@ -73,7 +73,15 @@ class CliCommands(NotaryTestCase):
         sc = self.scenario("fabricated_summary")
         ledger = os.path.join(self.tmp, "ledger.json")
         self.verify(sc, "--json-out", ledger)
+        checked_manifest = os.path.join(self.tmp, "checked-manifest.json")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["manifest", "--ledger", ledger, "--json-out", checked_manifest]), 0)
+        # A ledger that is not checked against its manifest and repository is untrusted input.
         code, report, _ = self.run_cli("gate", "--ledger", ledger)
+        self.assertEqual((code, report["gate"]["decision"]), (1, "insufficient_evidence"))
+        self.assertEqual(report["gate"]["unverified_decision"], "not_ready")
+        verified = ["--manifest", checked_manifest, "--repo", sc["repo"]]
+        code, report, _ = self.run_cli("gate", "--ledger", ledger, *verified)
         self.assertEqual((code, report["gate"]["decision"]), (1, "not_ready"))
         self.assertEqual(report["gate"]["policy"]["source"], "default")
         # A user policy that accepts failures still states its id and version.
@@ -84,7 +92,7 @@ class CliCommands(NotaryTestCase):
         policy["not_ready"]["statuses"] = []
         policy["not_ready"]["min_finding_severity"] = "critical"
         policy_path = self.write("lenient.json", json.dumps(policy))
-        code, report, _ = self.run_cli("gate", "--ledger", ledger, "--policy", policy_path)
+        code, report, _ = self.run_cli("gate", "--ledger", ledger, "--policy", policy_path, *verified)
         self.assertEqual(report["gate"]["policy"]["id"], "lenient")
         self.assertNotEqual(report["gate"]["decision"], "not_ready")
         bad_policy = self.write("bad.json", json.dumps({"schema": "notary.policy"}))

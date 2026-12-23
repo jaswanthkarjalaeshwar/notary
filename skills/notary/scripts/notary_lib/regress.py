@@ -24,6 +24,8 @@ def load_ledger(path, max_bytes, label="ledger"):
         raise InputError("%s exceeds the size limit" % label)
     try:
         data = json.loads(decode_text(raw))
+    except RecursionError:
+        raise InputError("%s is nested too deeply to be a notary report" % label)
     except ValueError as exc:
         raise InputError("%s is not valid JSON: %s" % (label, exc))
     if not isinstance(data, dict) or data.get("schema") != "notary.report" or data.get("command") != "verify":
