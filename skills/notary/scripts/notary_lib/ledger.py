@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 
-from . import extract
+from . import extract, names
 from .common import stable_id
 from .evidence import line_excerpt
 from .sanitize import sanitize
@@ -108,6 +108,7 @@ class LedgerBuilder:
         self.test_outcomes = self._aggregate_runs()
         self.artifact_outcomes = self._aggregate_artifacts()
         self._located_cache = {}
+        self._mention_note = {}
 
     # -- aggregation of executions and artifacts ----------------------------------
     def _aggregate_runs(self):
@@ -203,6 +204,8 @@ class LedgerBuilder:
         refs = entry["references"]
         impl, missing, test_refs = [], [], []
         test_names = {t["name"] for t in index.tests} | {t["qualname"] for t in index.tests}
+        meta = entry.get("reference_meta") or {}
+        external = []  # names that are never repository code (builtins, standard library, literals, ...)
         for f in refs["files"]:
             found, cands = index.find_file(f)
             lower = (found or f).lower()
@@ -217,7 +220,7 @@ class LedgerBuilder:
                     impl.append({"path": found, "symbol": None, "kind": "file", "lines": None, "exists": True,
                                  "changed_in_diff": changed, "placeholder": None, "constant_return": False,
                                  "wired": [], "via": "explicit_file", "explicit": True, "_sym": None})
-            else:
+            elif self._asserts_definition(entry, f, meta, is_test):
                 missing.append({"kind": "file", "name": f, "conclusive": not cands, "candidates": cands,
                                 "is_test": is_test})
         preferred_files = {i["path"] for i in impl}
@@ -239,10 +242,22 @@ class LedgerBuilder:
             if syms:
                 for sym in syms[:3]:
                     impl.append(self._symbol_impl(sym, "explicit_symbol", True))
-            else:
-                state, where = index.absence(name)
-                missing.append({"kind": "symbol", "name": name, "conclusive": state == "absent", "candidates": where[:3],
-                                "is_test": False, "state": state})
+                continue
+            category = names.classify(name, index.dependencies)
+            info = meta.get(name, {})
+            if category is not None or info.get("data_term") or not self._asserts_definition(entry, name, meta, False):
+                external.append(name)
+                continue
+            mentions = index.text_mentions(name)
+            if mentions:
+                # The name exists in code or configuration text but not as a definition notary can index.
+                self._mention_note.setdefault(key, []).append((name, mentions))
+                external.append(name)
+                continue
+            state, where = index.absence(name)
+            missing.append({"kind": "symbol", "name": name, "conclusive": state == "absent", "candidates": where[:3],
+                            "is_test": False, "state": state})
+        impl.extend(self._usage_trace(external, impl))
         for name in refs["weak_symbols"]:
             syms = [s for s in index.find_symbols(name) if not s.get("is_test_code")]
             for sym in syms[:2]:
@@ -271,6 +286,46 @@ class LedgerBuilder:
         result = (unique, missing, test_refs)
         self._located_cache[key] = result
         return result
+
+    def _asserts_definition(self, entry, name, meta, is_test):
+        """True when the text claims that this repository defines ``name`` (so its absence is a failure)."""
+        info = meta.get(name)
+        if entry["claim_type"] in ("tests_added", "documented", "removed"):
+            return True
+        if info is None:
+            return False
+        return bool(info.get("asserted"))
+
+    def _usage_trace(self, external, impl):
+        """Changed code that uses a referenced external name links the enclosing function as static trace."""
+        if self.diff is None or not external:
+            return []
+        out, seen = [], {(i["path"], i["symbol"]) for i in impl}
+        for name in external:
+            leaf = name.split(".")[-1].rstrip("()")
+            if len(leaf) < 3:
+                continue
+            full = re.compile(r"(?<![\w$])" + re.escape(name.rstrip("()")) + r"(?![\w$])")
+            short = re.compile(r"(?<![\w$])" + re.escape(leaf) + r"(?![\w$])")
+            for rel in self.diff.changed_paths():
+                analysis = self.index.py.get(rel) or self.index.js.get(rel)
+                fd = self.diff.get(rel)
+                if analysis is None or analysis.is_test or fd is None:
+                    continue
+                for line_no, text in fd.added:
+                    if not (full.search(text) or short.search(text)):
+                        continue
+                    sym = self.index.enclosing_symbol(rel, line_no)
+                    if sym is None or (sym["path"], sym["qualname"]) in seen:
+                        continue
+                    seen.add((sym["path"], sym["qualname"]))
+                    item = self._symbol_impl(sym, "usage_trace", False)
+                    item["usage"] = {"name": name, "line": line_no}
+                    out.append(item)
+                    break
+                if len(out) >= 3:
+                    return out
+        return out
 
     def _heuristic(self, entry):
         tokens = set(extract.content_tokens(entry["text"]))
@@ -409,6 +464,12 @@ class LedgerBuilder:
     def _impl_evidence(self, item):
         index = self.index
         text = index.texts.get(item["path"])
+        if item.get("via") == "usage_trace" and item.get("usage"):
+            return self.store.add("static_implementation", "changed code in %s line %d uses %s (in %s)" % (
+                item["path"], item["usage"]["line"], item["usage"]["name"], item["symbol"]), path=item["path"],
+                lines=[item["usage"]["line"], item["usage"]["line"]],
+                excerpt=line_excerpt(text, item["usage"]["line"], item["usage"]["line"], 1),
+                sha256=index.hashes.get(item["path"]), method="usage_trace")
         if item["symbol"]:
             summary = "%s %s defined in %s" % (item["kind"], item["symbol"], item["path"])
             if item["changed_in_diff"]:
@@ -493,7 +554,8 @@ class LedgerBuilder:
             ctx["uncertainty"].append("Claimed %s not found, but the scan was incomplete." % missing[0]["name"])
             return "untested", "I1U", "absence_inconclusive"
         if not impl:
-            ctx["uncertainty"].append("No file or symbol could be linked to this item.")
+            ctx["uncertainty"].append("No code could be linked to this item (named things such as builtins, "
+                                      "library calls, literals or fields are not repository definitions).")
             return "untested", "I3", "implementation_not_located"
         symbol_paths = {i["path"] for i in impl if i["symbol"]}
         considered = [i for i in impl if i["symbol"] or i["path"] not in symbol_paths]

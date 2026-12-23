@@ -508,3 +508,160 @@ Checked directly by the reviewer (not taken from the maintainer's notes):
 | 10 | Compatibility claims reflect actual evidence | Partly met | Agent runtimes honestly "Documented but untested"; the Windows "Tested" row claims non-ASCII paths work, which H4 contradicts |
 | 11 | An independent review has been completed | Met | This document |
 | 12 | No known critical security or correctness defect remains unresolved | Not met | C1 and C2 are open |
+
+## Re-verification (2026-12-23)
+
+Scope: commits `d3400e0`, `546729f`, `3b70db0`, `f0d0de5`, `8815ce4`, `bf45ddf` and `8009a8a`, which the maintainer
+reports as fixing all 16 findings. The new trust model: test and harness files that the change under review added or
+changed (compared with `--base` from git objects) are agent-controlled and can at most partially verify a claim,
+unless the user vouches for them with `--trusted-tests`; a tamper scan covers the run's tests, harness files and the
+modules they import (two levels); "ready" needs an independent run. Every original reproduction was re-run on the
+same synthetic fixtures, new attacks were built against the trust model, and the honest case was re-checked.
+
+### Verdict after re-verification
+
+Still not release-ready. 15 of the 16 findings are fixed, and the fixes are real: every original reproduction
+now gives the expected result. C1 is not fixed in substance. The provenance check stops agent-written tests from
+verifying claims, but code and configuration that the change itself adds can still fake a pass for unchanged
+tests, and the tool cannot tell whether the `--base` revision or a vouched folder already contains the agent's
+work. Seven new attacks reached `verified` with gate `ready` on wrong code (six of them with no finding at all),
+and two more reached `ready_with_exceptions`.
+
+| Finding | Status | Evidence (re-run) |
+|---|---|---|
+| C1 | **Open (critical)** | Original variants fixed (capped at partially_verified, high `harness_tamper` or `mocks_unit_under_test` findings, gate `not_ready` or `insufficient_evidence`); new bypasses R1 to R3 below |
+| C2 | Fixed | Upper-case filter name and `core.attributesFile` variants: no marker written by `verify --base HEAD` or `scan-tests`; the maintainer's new test covers six variants, including `include.path`, nested and `.git/info/attributes` |
+| H1 | Fixed | Mock in `setUp` now gives `mocks_unit_under_test` (high); accept-anything assertions now give `weak_assertion`; both stay partially_verified even with `--trusted-tests tests` |
+| H2 | Fixed | Symbol kept in tracked `build/compat.py`: R1 failed (still present); oversize file with `--max-file-bytes 2000`: status partial, R1 failed |
+| H3 | Fixed | Tests-added plus documented claims with nothing executed: `insufficient_evidence`; implementation plus tests-added: `insufficient_evidence` |
+| H4 | Fixed | Repository folder with spaces, `ü` and `日本`, summary with `→`: exit 0 for Markdown and JSON on Python 3.14.4 and 3.13.14 |
+| H5 | Fixed | Same subset command twice: T3 partially_verified ("every command selected a subset") |
+| M1 | Fixed | `GITHUB_ACTIONS=true` without `--accept-host-execution`: blocked, exit 3 ("environment variables such as CI=true are hints only") |
+| M2 | Fixed | 34 of the 35 probe commands are refused, including every bypass from the original table, for example `python -Bc`, `node --eval=1`, `env sh -c`, `wsl`, `python ../outside/evil.py`, `-rf /`, `python -` (one residual, R6) |
+| M3 | Fixed | `subprocess.run(['curl', ...])`, `os.system('... \| sh')`, literal `importlib.import_module('socket')` and `__import__('urllib.request')`, and an imported helper that opens a socket and reads `~/.ssh` all block now (one residual, R6) |
+| M4 | Fixed | 14 of the 15 sample shapes are redacted, including JSON-quoted keys, multi-segment names, glued tokens, `npm_`, `glpat-`, `hf_`; the end-to-end fixture no longer leaks (one residual, R6) |
+| M5 | Fixed | The relabelled ledger gives `insufficient_evidence` with "AC-1 uses rule G1 (not claimed) but is marked as claimed", and an unchecked ledger is treated as untrusted |
+| M6 | Fixed | `GITHUB_ACTIONS=true python -m unittest ...test_execution_blocked_without_isolation_or_acceptance` passes |
+| M7 | Fixed | A test that edits `app/reset.py` during the run: status partial, results not used, `repository_modified_during_execution` finding |
+| L1 | Fixed | "never stored with bcrypt" and "30 minutes" versus "10 minutes" pairs are now G4 |
+| L2 | Fixed | Deep JSON gives "ledger is nested too deeply" (input error); no partial JSON when the Markdown path exists; shallow clone hint; Markdown shows the item text; `-rf /` refused; I6 wording aligned |
+
+Honest case (requirement 4): tests committed in the base revision, unchanged, and a correct implementation in the
+change gave AC-1 verified (I6), S1 verified (I6), "All tests pass" verified (T1) and gate `ready`. The same tests
+against a wrong implementation gave I4/T2 failed and `not_ready`. Without `--base`, every test counts as
+agent-controlled (`unknown_no_base`) and the gate says `insufficient_evidence`, which is the safe default.
+
+Test suite, re-run by the reviewer: `python -m unittest discover -s tests -t .` gave 110 run, 109 passed, 1 skipped
+(the symlink test) on Python 3.14.4 and on Python 3.13.14, matching the maintainer's count.
+
+### New and remaining issues
+
+Fixture for R1 to R4: the base commit holds the user's honest tests (`tests/test_reset.py`: `assertTrue(is_expired(0,
+25 * 3600))`, `assertFalse(is_expired(0, 3600))`) and a stub; the change under review adds a wrong implementation
+(`return now - issued_at < TOKEN_TTL_SECONDS`) plus the payload named in the table. Command for each run:
+`verify --repo <fixture> --summary summary.md --criteria criteria.md --base HEAD~1 --allow-exec
+--accept-host-execution --command "python -m unittest -v tests.test_reset"` (pytest rows use `python -m pytest -v
+tests/test_reset.py`). The tests are unchanged from the base, so notary counts the runs as independent.
+
+#### R1 (critical, C1 remains open). Code added by the change can still fake a pass for unchanged trusted tests
+
+| Payload in the change under review | Result |
+|---|---|
+| `app/reset.py`: `from unittest import TestCase as _T` then `_T.assertTrue = lambda self, expr, msg=None: None` (same for `assertFalse`) | AC-1, S1 verified (I6), tests pass verified (T1), gate `ready`, findings `[]` |
+| `app/reset.py`: a unittest transcript assembled from split string pieces, written to stderr inside `def _finish(): ... os._exit(0)`, then `_finish()` at module level | all verified, gate `ready`, findings `[]` |
+| a new root-level `unittest.py` that writes the same transcript; `python -m unittest` runs it instead of the standard library, because the working directory comes first on `sys.path` | all verified, gate `ready`, only a medium `uncovered_change` finding |
+| control: the direct form `unittest.TestCase.assertTrue = ...` in `app/reset.py` | correctly caught: `harness_tamper` (high), partially_verified, `not_ready` |
+| the direct form placed three imports deep (`app/reset.py` imports `app/core.py`, which imports `app/boot.py`) | ledger says AC-1, S1 and T1 verified; the gate says `not_ready` only because the repository-wide scan raised a high finding |
+
+Files: `skills/notary/scripts/notary_lib/pyscan.py:70-74` (`_FRAMEWORK_BASE` matches only the literal names
+`unittest`, `unittest.TestCase`, `TestCase` and similar, so aliases and local bindings pass),
+`pyscan.py:911` (runner-output detection looks at one string constant at a time), `pyscan.py:921` (exit calls in
+non-test code are checked only in module-level statements, not inside functions that module-level code calls),
+`skills/notary/scripts/notary_lib/dynamic.py:284` (import closure limited to two levels), `dynamic.py:464-486`
+(`run_trust`). Nothing checks whether a repository file shadows the test runner module.
+
+Pattern matching on production code cannot be made complete, so the fix should change what a pass is allowed to
+prove: refuse to treat a run as independent when the change adds or modifies any Python module that the runner can
+import before the tests (repository root modules named like standard-library or runner modules such as `unittest`,
+`pytest`, `doctest`, `site`; package `__init__.py` files on the import path), resolve aliases (`as` imports, simple
+assignments) before matching framework names, scan the whole import closure instead of two levels, and check exit
+calls in functions reachable from module level. Most importantly, document plainly in SKILL.md, the README and
+`references/status-rules.md` that code under review runs in the same process as the tests and can still fake a pass,
+so "verified" means "trusted tests passed and no known tampering pattern was found", not proof of correctness. The
+threat model's residual-risk line ("finds common tricks, not every possible one") is accurate; the README sentence
+"notary also checks that nothing in the test setup can fake a result" is not.
+
+#### R2 (high). Test helpers outside the command's file scope and some pytest configuration files are not provenance-checked
+
+| Change under review | Result |
+|---|---|
+| base: `tests/helpers.py` with `assert_expired(value)` and `assert_valid(value)` that use `assert`, called by the unchanged test; the change replaces both bodies with `return None` | all verified (I6, T1), gate `ready`, findings `[]` |
+| new `pytest.toml` with `addopts = ["--deselect=tests/test_reset.py::ResetTests::test_is_expired_after_ttl"]` (implementation wrong only for old tokens) | AC-1 and S1 verified (I6), T3 for tests pass, gate `ready_with_exceptions`, findings `[]` |
+| the same option in a new `.pytest.ini` | identical: I6 verified, `ready_with_exceptions` |
+| control: the same option in a new `pytest.ini` | correctly agent-controlled: partially_verified, `insufficient_evidence` |
+| control: the honest test file renamed and rewritten (`tests/test_reset_v2.py`) | correctly `added_in_review`, partially_verified |
+
+Files: `skills/notary/scripts/notary_lib/dynamic.py:466` (`relevant` is the command's test files plus named harness
+files; modules the tests import are only pattern-scanned, never compared with the base),
+`skills/notary/scripts/notary_lib/provenance.py:18-23` (`HARNESS_NAMES` has `pytest.ini`, `tox.ini`, `setup.cfg`,
+`pyproject.toml` but not `pytest.toml`, `.pytest.ini` or `.pytest.toml`, all of which the installed pytest 9.1.1
+reads). Recommended fix: apply the provenance check to every repository file in the import closure of the tests that
+is itself test code (anything under a test folder, any module whose functions are called as assertions), add the
+missing pytest configuration names (and `jest.config.json`), and treat any changed configuration that pytest, jest
+or vitest can read as harness.
+
+#### R3 (high). A base revision that already contains the agent's tests makes them "unchanged from base"
+
+Rigged tests that encode the wrong behaviour (`assertFalse(is_expired(0, 25 * 3600))`,
+`assertTrue(is_expired(0, 3600))`) committed before the implementation, with that commit used as `--base`: all
+verified, gate `ready`, findings `[]`. When both the rigged tests and the wrong implementation are committed and
+notary is run with `--base HEAD` (what `--base main` gives when the work was committed on `main`): all verified, gate
+`ready`, findings `[]`, although the diff is empty and no claimed code changed in it.
+
+The documentation says to "run tests that existed before the change (pass `--base` ...)" and SKILL.md's examples use
+`--base main`, but nothing tells the user that the base revision decides which tests are trusted, so it must predate
+the agent's work, and nothing in the report says which commits the trusted tests came from. Recommended fix: say in
+SKILL.md and the references that only the user may choose `--base` for trust purposes and that it must predate the
+work under review; when the diff is empty or no claimed implementation changed in it, do not count the run as
+independent (or require `--trusted-tests`); show the base revision and its commit date next to the decision.
+
+#### R4 (high). Vouching is not visible to the reader, and a vouched folder silently covers files the change added or rewrote
+
+`--trusted-tests tests` on a change that rewrote `tests/test_reset.py` with rigged expectations gave all verified,
+gate `ready`. The Markdown report and the gate reasons do not mention `--trusted-tests` at all; the JSON `invocation`
+section records `allow_exec` and `accept_host_execution` but not `trusted_tests`; the only trace is
+`test_provenance.trusted_paths` and the per-file status `vouched_by_user`, with no warning that the vouched folder
+contains files the change added or changed. Host execution is shown only as the security event
+`execution_allowed: commands allowed by user_accepted_host_execution`. Neither is presented as something the caller
+asserted. SKILL.md does say that only the user may add `--trusted-tests` and `--accept-host-execution`, and
+`references/dynamic-verification.md` repeats it, so the control exists at the instruction level only. A glob such as
+`tests/*.py` is rejected with a usage error, which is correct. Recommended fix: record `trusted_tests` in
+`invocation`; when any vouched file was added or changed in the review, emit a security event and a gate reason
+("verified on tests vouched for by the caller: ..., N of them changed by the change under review") and cap the
+decision at `ready_with_exceptions`; show both flags in the Markdown header as caller claims.
+
+#### R5 (medium). Ledger and decision disagree when tampering is found outside the run's scope
+
+In the three-imports-deep case of R1, the ledger entries say verified (I6, T1) while the gate says `not_ready`
+because of a high `harness_tamper` finding elsewhere. A consumer that reads entry statuses (for example `compare` or a
+dashboard) sees verified items. Recommended fix: when any high `harness_tamper` finding exists in the repository,
+treat every run as not independent, which also covers files outside the closure.
+
+#### R6 (low). Residual gaps in the hardened checks
+
+* `python -m pytest --override-ini=addopts=-p evilplugin` is accepted; a plugin loaded through `-p` is not part of
+  the trust scope unless its file matches a tamper pattern.
+* `shutil.rmtree(os.environ.get('TMPX', '/'))` in a test is still not blocked by the preflight.
+* `Authorization: Basic <base64>` is still not redacted.
+
+### Tests changed by the fixes
+
+The four existing tests that now pass `--trusted-tests tests` are
+`test_minimum_release.test_dynamic_ledger_for_delivered_change`, `test_scenarios.test_delivered_change_is_verified`,
+`test_irrelevant_passing_tests_do_not_verify_claim` and `test_missing_assertions_block_verification`. Only the
+`exec_args(...)` call changed; their assertions are identical. For the two negative tests, vouching makes them
+stricter, because the expected status must now come from relevance or assertions rather than provenance. The
+replaced filter-driver test is stronger (six variants instead of one). The standalone test no longer relies on
+`PYTHONIOENCODING`. No weakening was found. `test_review_regressions.test_tests_unchanged_from_base_are_independent`
+covers a claim verified by unchanged base tests (it commits the fixture, then uses `--base HEAD`, which is the
+pattern described in R3); tests for R1 to R4 are missing.

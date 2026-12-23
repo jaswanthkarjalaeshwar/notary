@@ -10,7 +10,7 @@ import json
 import posixpath
 import re
 
-from . import jsscan, pyscan
+from . import jsscan, names, pyscan
 from .common import sha256_bytes, stable_id
 from .fsguard import RepoFS
 
@@ -85,6 +85,8 @@ class RepoIndex:
         self.package_json = {}
         self.tamper = {}
         self.tracked_listing = False
+        self.dependencies = set()
+        self._mention_cache = {}
 
     # -- building --------------------------------------------------------------
     def build(self, listed=None, tracked=False):
@@ -112,6 +114,14 @@ class RepoIndex:
                 if text is not None:
                     self.attributes[rel] = text
         self._aliases()
+        dependency_texts = {}
+        for rel in self.files:
+            name = rel.rsplit("/", 1)[-1].lower()
+            if re.match(r"^requirements.*\.(?:txt|in)$", name) or name in ("package.json", "pyproject.toml", "setup.cfg"):
+                text = self.configs.get(rel) or fs.read_text(rel)
+                if text is not None:
+                    dependency_texts[rel] = text
+        self.dependencies = names.parse_dependencies(dependency_texts)
         for rel in self.files:
             lower = rel.lower()
             if lower.endswith(PY_EXT):
@@ -339,6 +349,47 @@ class RepoIndex:
             if language == "js" and rel.lower().endswith(jsscan.JS_EXTENSIONS):
                 return False
         return True
+
+    _DATA_EXT = (".sql", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".html", ".htm", ".jinja", ".j2", ".vue",
+                 ".svelte", ".graphql", ".proto", ".xml", ".csv", ".env.example", ".properties", ".conf")
+
+    def text_mentions(self, name: str, limit: int = 3):
+        """Where ``name`` exists as data rather than as code: data and configuration files (as a word) and
+        quoted string literals in non-test code (for example a JSON key). Identifiers used in code or tests,
+        and documentation, do not count: calling or importing a name does not define it."""
+        leaf = name.split(".")[-1].rstrip("()")
+        if leaf in self._mention_cache:
+            return self._mention_cache[leaf]
+        word = re.compile(r"(?<![\w$])" + re.escape(leaf) + r"(?![\w$])")
+        quoted = re.compile(r"([\"'`])" + re.escape(leaf) + r"\1")
+        found = []
+        for rel in self.files:
+            lower = rel.lower()
+            analysis = self.py.get(rel) or self.js.get(rel)
+            if analysis is not None:
+                if analysis.is_test:
+                    continue
+                text = self.texts.get(rel)
+                if text and quoted.search(text):
+                    found.append(rel)
+            elif lower.endswith(self._DATA_EXT):
+                text = self.configs.get(rel) or self.fs.read_text(rel)
+                if text and word.search(text):
+                    found.append(rel)
+            if len(found) >= limit:
+                break
+        self._mention_cache[leaf] = found
+        return found
+
+    def enclosing_symbol(self, rel: str, line: int):
+        """The innermost function, method or class whose lines contain ``line``."""
+        best = None
+        for sym in self.symbols:
+            if sym["path"] != rel or sym["kind"] == "variable" or not (sym["line"] <= line <= sym["end_line"]):
+                continue
+            if best is None or (sym["end_line"] - sym["line"]) < (best["end_line"] - best["line"]):
+                best = sym
+        return best
 
     def code_files_unindexed(self):
         """Python or JS/TS files that are listed but were not indexed (size, budget, binary or unreadable)."""

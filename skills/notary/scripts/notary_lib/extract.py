@@ -115,6 +115,28 @@ _URL = re.compile(r"https?://[^\s<>()`\"']{3,300}")
 _JSX = re.compile(r"<([A-Z][A-Za-z0-9]{1,60})\s*/?>")
 _ROUTE = re.compile(r"(?:\b(GET|POST|PUT|PATCH|DELETE)\s+)?(/(?:api|v\d+|auth|admin|users?|graphql)(?:/[\w:{}\[\].-]*)*)")
 _IDENT = re.compile(r"^[A-Za-z_$][\w$]*(?:(?:\.|::|#)[A-Za-z_$][\w$]*){0,3}(?:\(\))?$")
+_CALL_WITH_ARGS = re.compile(r"^([A-Za-z_$][\w$]*(?:(?:\.|::|#)[A-Za-z_$][\w$]*){0,3})\((.{1,120})\)$")
+# Words that make a sentence assert that this repository defines a name.
+_DEFINE_VERB = re.compile(
+    r"\b(?:add(?:ed|s|ing)?|implement(?:ed|s|ing)?|creat(?:ed|es|e|ing)|introduc(?:ed|es|e|ing)|defin(?:ed|es|e|ing)|"
+    r"wr(?:ote|itten|ite|iting)|buil[dt]|expos(?:ed|es|e)|export(?:ed|s)?|renam(?:ed|es|e|ing)|mov(?:ed|es|e|ing)|"
+    r"extract(?:ed|s)?|new)\b", re.I)
+_FILE_VERB = re.compile(r"\b(?:updat(?:ed|es|e)|chang(?:ed|es|e)|modif(?:ied|ies|y)|edit(?:ed|s)?|touch(?:ed|es))\b", re.I)
+_USAGE_BEFORE = re.compile(
+    r"\b(?:using|uses?|used|with|via|through|calls?|calling|called|raises?|raising|raised|throws?|throwing|thrown|"
+    r"returns?|returning|returned|from|imports?|importing|imported|on|of|as an?|as the|is|are|be|equals?|reads?|"
+    r"reading|sets?|setting|accepts?|accepting|requires?|includes?|including|contains?|shows?|labelled|labeled|"
+    r"named|than|like|by|for|reject(?:s|ed)?)\s+(?:the\s+|a\s+|an\s+)?$", re.I)
+_DEF_AFTER = re.compile(r"^[`'\s]{0,3}(?:was|were|is|are|has been|have been|now)?\s*(?:added|implemented|created|introduced|"
+                        r"defined|exported|exposed)\b", re.I)
+_DATA_AFTER = re.compile(
+    r"^[`'\s]{0,3}(?:field|column|key|property|attribute|parameter|param|argument|flag|option|header|label|button|link|"
+    r"environment variable|env var|variable|setting|value|status|code|table|endpoint|route|event|message|text|"
+    r"string|format|type)s?\b", re.I)
+_DATA_BEFORE = re.compile(r"\b(?:field|column|key|property|attribute|parameter|param|argument|flag|option|header|"
+                          r"label|button|setting|value|table|event|message)\s+$", re.I)
+_CLAUSE_BREAK = re.compile(r"[.;!?](?=\s|$)|\bbut\b|\bso that\b|\bwhich\b|\bwhile\b")
+_PATH_LINK = re.compile(r"\b(?:in|to|inside|into|within|under|at)\s+$", re.I)
 _COMMAND_WORDS = {
     "python", "python3", "py", "pytest", "npm", "npx", "yarn", "pnpm", "node", "make", "go", "cargo", "git",
     "docker", "uv", "poetry", "tox", "jest", "vitest", "bash", "sh", "pip", "deno", "bun", "mvn", "gradle",
@@ -235,6 +257,12 @@ def _classify_backtick(content: str, refs):
         name = body[:-2] if body.endswith("()") else body
         refs["symbols"].append(name.replace("::", ".").replace("#", "."))
         return
+    call = _CALL_WITH_ARGS.match(body)
+    if call:
+        refs["symbols"].append(call.group(1).replace("::", ".").replace("#", "."))
+        if re.search(r"[A-Za-z_]", call.group(2)):
+            refs.setdefault("signatures", []).append(call.group(1))
+        return
 
 
 def _norm_path(path: str) -> str:
@@ -244,8 +272,61 @@ def _norm_path(path: str) -> str:
     return path
 
 
+def _clause_around(text, start, end):
+    """The clause that contains text[start:end], split at sentence punctuation and a few conjunctions."""
+    left = 0
+    for m in _CLAUSE_BREAK.finditer(text, 0, start):
+        left = m.end()
+    m = _CLAUSE_BREAK.search(text, end)
+    right = m.start() if m else len(text)
+    return text[left:start], text[end:right]
+
+
+def reference_meta(text: str, refs):
+    """For each symbol or file reference: does the text assert that this repository defines it?"""
+    meta = {}
+    signatures = set(refs.get("signatures", []))
+    files = list(refs.get("files", []))
+
+    def occurrences(name):
+        for m in re.finditer(r"`([^`\n]{1,200})`", text):
+            body = m.group(1).strip()
+            base = body[:-2] if body.endswith("()") else body
+            call = _CALL_WITH_ARGS.match(body)
+            if base == name or (call and call.group(1) == name) or base.rstrip("/") == name:
+                yield m.start(), m.end()
+        for m in re.finditer(r"(?<![\w./`-])" + re.escape(name) + r"(?:\(\))?(?![\w`])", text):
+            yield m.start(), m.end()
+
+    for kind, names in (("symbol", refs.get("symbols", []) + refs.get("weak_symbols", [])), ("file", files)):
+        for name in names:
+            info = meta.setdefault(name, {"kind": kind, "asserted": False, "data_term": False, "signature": name in signatures,
+                                          "path_qualified": False})
+            for start, end in occurrences(name):
+                before, after = _clause_around(text, start, end)
+                tail = before[-40:]
+                usage = bool(_USAGE_BEFORE.search(tail))
+                if _DATA_AFTER.match(after) or _DATA_BEFORE.search(tail):
+                    info["data_term"] = True
+                defined = (_DEFINE_VERB.search(before) and not usage) or _DEF_AFTER.match(after)
+                if kind == "file" and _FILE_VERB.search(before) and not usage:
+                    defined = True
+                if kind == "file" and _DEFINE_VERB.search(before) and _PATH_LINK.search(tail):
+                    defined = True
+                if defined:
+                    info["asserted"] = True
+                if kind == "symbol" and any(f in before + after for f in files) and re.search(
+                        r"\b(?:in|inside|within|from|of|to|into)\s+[`'\"]?[\w./-]+\.\w+", after + " " + before):
+                    info["path_qualified"] = True
+            if info["signature"] or (info["path_qualified"] and kind == "symbol"):
+                info["asserted"] = True
+            if info["data_term"] and kind == "symbol":
+                info["asserted"] = False
+    return meta
+
+
 def references(text: str):
-    refs = {"files": [], "symbols": [], "weak_symbols": [], "commands": [], "urls": [], "routes": []}
+    refs = {"files": [], "symbols": [], "weak_symbols": [], "commands": [], "urls": [], "routes": [], "signatures": []}
     for m in _URL.finditer(text):
         refs["urls"].append(m.group(0).rstrip(".,;:"))
     stripped = _URL.sub(" ", text)
@@ -491,7 +572,9 @@ def _make_entry(item: Item, part: str, source: str, prefix: str, counters):
     mod, rfc = modality(raw)
     # References come from the unredacted text (redaction must not hide a file or symbol name);
     # each reference is sanitized on its own before it is stored.
-    refs = _clean_refs(references(raw))
+    raw_refs = references(raw)
+    meta = reference_meta(raw, raw_refs)
+    refs = _clean_refs(raw_refs)
     expected_absent = []
     rename = _RENAME.search(text)
     if rename:
@@ -525,6 +608,7 @@ def _make_entry(item: Item, part: str, source: str, prefix: str, counters):
         "subjective_terms": subjective,
         "out_of_scope": out_of_scope,
         "references": refs,
+        "reference_meta": {clean_line(k, 200): v for k, v in meta.items()},
         "expected_absent": sorted(set(expected_absent)),
         "numeric_bounds": numeric_bounds(text),
         "heading": clean_line(item.heading, 80) if item.heading else None,

@@ -388,20 +388,30 @@ class _Analyzer:
 
     # -- definitions -------------------------------------------------------------
     def _defs(self, body, class_stack, in_type_checking, module_skip, class_skip=None, class_is_test=False,
-              class_abstract=False):
+              class_abstract=False, in_function=False):
         r = self.r
         for node in body:
             if isinstance(node, ast.If):
                 tc = dotted(node.test) or ""
                 self._defs(node.body, class_stack, in_type_checking or tc.endswith("TYPE_CHECKING"), module_skip,
-                           class_skip, class_is_test, class_abstract)
+                           class_skip, class_is_test, class_abstract, in_function)
                 self._defs(node.orelse, class_stack, in_type_checking, module_skip, class_skip, class_is_test,
-                           class_abstract)
+                           class_abstract, in_function)
                 continue
             if isinstance(node, ast.Try):
                 for block in [node.body] + [h.body for h in node.handlers] + [node.orelse, node.finalbody]:
                     self._defs(block, class_stack, in_type_checking, module_skip, class_skip, class_is_test,
-                               class_abstract)
+                               class_abstract, in_function)
+                continue
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and not class_stack and not in_function:
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Name) and not target.id.startswith("__"):
+                        end = getattr(node, "end_lineno", node.lineno) or node.lineno
+                        r.symbols.append({
+                            "name": target.id, "qualname": target.id, "kind": "variable", "line": node.lineno,
+                            "def_line": node.lineno, "end_line": end, "decorators": [], "class": None, "params": [],
+                            "placeholder": None, "constant_return": False, "route": None, "language": "python"})
                 continue
             if isinstance(node, ast.ClassDef):
                 bases = [dotted(b) or "" for b in node.bases]
@@ -444,7 +454,7 @@ class _Analyzer:
                 if is_test_fn:
                     r.tests.append(self._test(node, class_stack, module_skip or class_skip))
                 # Nested functions are indexed as symbols too (for example route factories).
-                self._defs(node.body, class_stack, in_type_checking, module_skip, class_skip, False, False)
+                self._defs(node.body, class_stack, in_type_checking, module_skip, class_skip, False, False, True)
 
     def _symbol(self, node, kind, class_stack, decorators):
         end = getattr(node, "end_lineno", node.lineno) or node.lineno
