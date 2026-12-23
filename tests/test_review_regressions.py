@@ -145,6 +145,20 @@ class H2ExistenceCoverage(NotaryTestCase):
         self.assertEqual((entry(report, "S1")["status"], entry(report, "S1")["rule"]), ("verified", "R2"))
 
 
+class H1WeakJsAssertions(NotaryTestCase):
+    def test_weak_js_matchers_do_not_count_as_meaningful(self):
+        repo = os.path.join(self.tmp, "web")
+        self.write("src/token.js", "export function isExpired(issued, now) {\n  return now - issued < 86400;\n}\n", base=repo)
+        self.write("test/token.test.js", "import { isExpired } from '../src/token';\n"
+                   "it('old token', () => { expect(isExpired(0, 90000)).toBeDefined(); });\n"
+                   "it('fresh token', () => { expect(isExpired(0, 10)).not.toBeNull(); });\n"
+                   "it('type', () => { expect(typeof isExpired(0, 1)).toBe('boolean'); });\n"
+                   "it('real', () => { expect(isExpired(0, 10)).toBe(false); });\n", base=repo)
+        _, report, _ = self.run_cli("scan-tests", "--repo", repo, expect=0)
+        weak = {f["details"]["test"] for f in report["findings"] if f["kind"] == "weak_assertion"}
+        self.assertEqual(weak, {"old token", "fresh token", "type"})
+
+
 @unittest.skipUnless(HAVE_GIT, "git is required for these fixtures")
 class H3StaticOnlyReady(NotaryTestCase):
     def test_no_ready_without_execution(self):

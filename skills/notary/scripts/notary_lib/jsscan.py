@@ -919,7 +919,7 @@ class _Js:
                 "assertions": 0, "trivial_assertions": [], "skip": None, "xfail": False, "conditional_skip": False,
                 "early_return": None, "unreachable_assertions": [], "commented_assertions": [], "swallowed": [],
                 "mocked_targets": [], "mocks_unit": [], "exercises_code": False, "has_params": False, "names": [],
-                "calls": [], "docstring": "", "comments": [], "focused": False, "todo": False,
+                "calls": [], "docstring": "", "comments": [], "focused": False, "todo": False, "weak_assertions": [],
             }
             if tok.value in ("xit", "xtest") or "skip" in mods:
                 test["skip"] = {"kind": "skip", "line": tok.line}
@@ -978,6 +978,9 @@ class _Js:
                         test["unreachable_assertions"].append(cur.line)
                     else:
                         test["trivial_assertions"].append(cur.line)
+                    continue
+                if is_call and returned_at is None and self._weak_expect(idx + 1):
+                    test.setdefault("weak_assertions", []).append(cur.line)
                     continue
             elif cur.value == "assert" and not _is(prev, "punct", ".") and (is_call or _is(nxt, "punct", ".")):
                 assertion = True
@@ -1052,6 +1055,26 @@ class _Js:
         if literal and matcher.value == "toBeDefined" and arg[0].value not in ("undefined",):
             return True
         return False
+
+    def _weak_expect(self, open_idx):
+        """expect(x).toBeDefined(), .not.toBeNull(), .toBeInstanceOf(...), expect(typeof x).toBe(...)."""
+        t = self.t
+        close = _match_brace(t, open_idx, "(", ")")
+        if close < 0 or not _is(self.tok(close + 1), "punct", "."):
+            return False
+        typeof = _is(self.tok(open_idx + 1), "id", "typeof")
+        k = close + 2
+        negated = _is(self.tok(k), "id", "not") and _is(self.tok(k + 1), "punct", ".")
+        if negated:
+            k += 2
+        matcher = self.tok(k)
+        if not _is(matcher, "id"):
+            return False
+        if typeof and matcher.value in ("toBe", "toEqual"):
+            return True
+        if not negated and matcher.value in ("toBeDefined", "toBeInstanceOf"):
+            return True
+        return negated and matcher.value in ("toBeNull", "toBeUndefined", "toBeNaN")
 
     def _trivial_assert(self, idx):
         t = self.t
