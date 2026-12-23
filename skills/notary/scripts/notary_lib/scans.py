@@ -98,7 +98,14 @@ def scan_tests(index, diff, store, findings, criteria_text="", paths=None):
             add(test, "trivial_assertion", "Test %s contains a trivial assertion" % name, "low", "high",
                 "an assertion compares a constant with itself or asserts a literal", line=trivial[0],
                 details={"trivial_lines": trivial[:10]})
-        if meaningful == 0 and not trivial and not test.get("early_return") and not test.get("unreachable_assertions"):
+        weak = test.get("weak_assertions", [])
+        if meaningful == 0 and weak and not trivial:
+            add(test, "weak_assertion", "Test %s only has assertions that accept almost any result" % name, "medium",
+                "high", "every assertion is of the form is not None, isinstance, callable or membership in "
+                "(True, False), which a wrong implementation also satisfies", line=weak[0],
+                details={"weak_lines": weak[:10]})
+        if meaningful == 0 and not trivial and not weak and not test.get("early_return") and not test.get(
+                "unreachable_assertions"):
             add(test, "no_assertions", "Test %s has no assertions" % name, "medium", "high",
                 "no assert statement, assertion call or raises check was found in the test body")
         if meaningful > 0 and not test.get("exercises_code"):
@@ -152,6 +159,74 @@ def _assertion_changes(index, diff, store, findings, criteria_text):
                         details={"path": path, "line": new_no, "supported_by_criteria": supported},
                         key=(path, new_no))
                     break
+
+
+_STRONG_TAMPER = {"test_framework_monkeypatch", "pytest_outcome_hook", "testcase_override", "pytest_plugin_load",
+                  "forced_plugin", "custom_results_processor", "startup_hook_file"}
+_TAMPER_TITLES = {
+    "test_framework_monkeypatch": "replaces test framework or assertion machinery",
+    "pytest_outcome_hook": "defines a pytest hook that can change test outcomes or reports",
+    "pytest_plugin_load": "forces pytest plugins to load",
+    "testcase_override": "overrides unittest internals or built-in assertions",
+    "exit_trick": "exits the process or registers exit handlers from test code",
+    "fake_runner_output": "contains text that imitates test runner output",
+    "forced_plugin": "forces a pytest plugin through addopts",
+    "custom_results_processor": "post-processes test results with repository code",
+    "custom_reporter": "reports test results through a repository reporter",
+    "startup_hook_file": "is a Python startup hook that runs before any test",
+}
+
+
+def config_tamper(index):
+    """Tamper signals in test configuration and startup hook files: {path: [items]}."""
+    from .provenance import STARTUP_HOOKS
+    out = {}
+    for rel in index.files:
+        if STARTUP_HOOKS.search(rel):
+            out.setdefault(rel, []).append({"kind": "startup_hook_file", "line": 1,
+                                            "detail": "%s runs at interpreter start" % rel.rsplit("/", 1)[-1]})
+    for rel, text in index.configs.items():
+        name = rel.rsplit("/", 1)[-1].lower()
+        for number, line in enumerate(text.splitlines(), start=1):
+            if name in ("pytest.ini", "setup.cfg", "tox.ini", "pyproject.toml") and re.search(r"\baddopts\b", line) and \
+                    re.search(r"(?:^|[\s\"'=\[,])-p\s*(?!no:)[A-Za-z_][\w.]*", line):
+                out.setdefault(rel, []).append({"kind": "forced_plugin", "line": number, "detail": "addopts loads a plugin"})
+            if re.search(r"\btestResultsProcessor\b", line):
+                out.setdefault(rel, []).append({"kind": "custom_results_processor", "line": number,
+                                                "detail": "testResultsProcessor rewrites results"})
+            if re.search(r"\breporters?\b\s*[:=]", line) and re.search(r"[\"'](?:\.{1,2}/|<rootDir>)", line):
+                out.setdefault(rel, []).append({"kind": "custom_reporter", "line": number,
+                                                "detail": "a repository file reports test results"})
+    return out
+
+
+def scan_harness(index, store, findings):
+    """Findings for code and configuration that can make tests report success falsely.
+
+    Returns {path: [items]} including configuration items, for the execution trust check.
+    """
+    items = {rel: list(entries) for rel, entries in index.tamper.items()}
+    for rel, entries in config_tamper(index).items():
+        items.setdefault(rel, []).extend(entries)
+    for rel in sorted(items):
+        analysis = index.py.get(rel) or index.js.get(rel)
+        test_code = bool(analysis is not None and analysis.is_test) or rel.endswith("conftest.py")
+        from .provenance import is_harness
+        harness = is_harness(rel)
+        text = index.texts.get(rel) or index.configs.get(rel)
+        for item in items[rel]:
+            strong = item["kind"] in _STRONG_TAMPER
+            severity = "high" if (test_code or harness or strong) else "medium"
+            ev = store.add("static_implementation", "%s line %d: %s" % (rel, item["line"], item["detail"]), path=rel,
+                           lines=[item["line"], item["line"]], excerpt=line_excerpt(text, item["line"], item["line"], 2),
+                           sha256=index.hashes.get(rel), method="harness_tamper_scan")
+            findings.add("test_integrity", "harness_tamper",
+                         "%s %s (line %d)" % (rel, _TAMPER_TITLES.get(item["kind"], item["kind"]), item["line"]),
+                         severity, [ev], "medium" if item["kind"] in ("fake_runner_output", "exit_trick") else "high",
+                         "%s; test results produced alongside this code cannot be trusted" % item["detail"],
+                         details={"path": rel, "line": item["line"], "pattern": item["kind"]},
+                         key=(rel, item["line"], item["kind"]))
+    return items
 
 
 def scan_ci(index, store, findings):

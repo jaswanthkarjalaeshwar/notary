@@ -7,6 +7,7 @@ import os
 import time
 
 from . import artifacts, diffparse, dynamic, extract, gate, gitio, regress, scans, wtdiff
+from . import provenance as provenance_mod
 from .common import (EXIT_BLOCKED, EXIT_OK, InputError, UsageError, decode_text, read_input_file, sha256_bytes,
                      stable_id)
 from .evidence import EvidenceStore, FindingStore
@@ -361,6 +362,34 @@ def _impact(args, report, index, ws, entries):
     return section
 
 
+def _provenance_section(index, origin):
+    files = sorted({t["path"] for t in index.tests} | {f for f in index.files if provenance_mod.is_harness(f)})
+    rows = [{"path": f, "status": origin.status(f), "harness": provenance_mod.is_harness(f)} for f in files[:300]]
+    summary = {}
+    for row in rows:
+        summary[row["status"]] = summary.get(row["status"], 0) + 1
+    return dict(origin.describe(), files=rows, counts=summary,
+                note="Results from tests or harness files that the change under review added or changed can show "
+                     "that tests fail, but cannot verify a claim. Pass --trusted-tests for tests you reviewed.")
+
+
+def _uncovered_changes(index, diff, entries, store, findings):
+    """Changed source files that no claim or criterion covers (traceability gap)."""
+    if diff is None:
+        return
+    covered = {i["path"] for e in entries for i in e["implementation"]}
+    for rel in diff.changed_paths():
+        analysis = index.py.get(rel) or index.js.get(rel)
+        fd = diff.get(rel)
+        if analysis is None or analysis.is_test or rel in covered or (fd is not None and fd.status == "deleted"):
+            continue
+        ev = store.add("static_implementation", "%s changed in the diff; no claim or criterion covers it" % rel, path=rel,
+                       sha256=index.hashes.get(rel), method="diff_analysis")
+        findings.add("traceability", "uncovered_change", "%s changed but no claim or criterion describes the change" % rel,
+                     "medium", [ev], "medium", "the file is in the diff and no ledger entry links to it",
+                     method="diff_analysis", details={"path": rel}, key=(rel, "uncovered"))
+
+
 def run_verify(args, ctx, report):
     report.mode = "standard"
     if not (args.criteria or args.summary or args.plan):
@@ -394,12 +423,21 @@ def _run_verify(args, ctx, report, ws):
     per_test = scans.scan_tests(index, diff, store, findings, criteria_text or "")
     scans.scan_ci(index, store, findings)
     scans.scan_completion(index, diff, store, findings)
+    tamper_items = scans.scan_harness(index, store, findings)
+    trusted = []
+    for raw in getattr(args, "trusted_tests", None) or []:
+        rel = safe_rel(raw)
+        if rel is None or not (ws.fs.exists(rel) or ws.fs.isdir(rel)):
+            raise UsageError("--trusted-tests path is not inside the repository or does not exist: %s" % raw)
+        trusted.append(rel)
+    origin = provenance_mod.Provenance(ws.git if ws.is_git else None, ws.fs, diff_info, trusted)
+    report.sections["test_provenance"] = _provenance_section(index, origin)
     arts = _artifacts(args, report, index, ws, diff, store, findings)
     dyn = {"requested": False, "state": "not_requested", "reasons": [], "runs": []}
     runs = []
     if args.allow_exec or args.commands:
         report.available.append("process_execution")
-        dyn, runs = dynamic.run(index, args.commands or [], args, report, store, ws.root)
+        dyn, runs = dynamic.run(index, args.commands or [], args, report, store, findings, ws.root, origin, tamper_items)
         report.resources["commands_executed"] = len(runs)
         if dyn["state"] == "blocked":
             report.degrade("blocked", "dynamic verification was requested but blocked: %s" % "; ".join(dyn["reasons"][:2]))
@@ -413,6 +451,7 @@ def _run_verify(args, ctx, report, ws):
     report.limitations.append("notary makes no network requests; deployments and live third-party behaviour cannot be observed.")
     builder = LedgerBuilder(index, diff, diff_info, store, findings, per_test, runs, arts, dyn, contradictions)
     entries, trace = builder.build(criteria, claims + plan)
+    _uncovered_changes(index, diff, entries, store, findings)
     impact = _impact(args, report, index, ws, entries)
     if impact and impact.get("unmapped_files"):
         for rel in impact["unmapped_files"][:50]:
@@ -519,6 +558,7 @@ def run_scan(args, ctx, report, kind):
         if kind == "tests":
             scans.scan_tests(index, None, store, findings, "", paths or None)
             scans.scan_ci(index, store, findings)
+            scans.scan_harness(index, store, findings)
         else:
             scans.scan_completion(index, diff, store, findings, paths or None)
         finding_list = findings.as_list()

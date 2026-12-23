@@ -111,29 +111,40 @@ class LedgerBuilder:
 
     # -- aggregation of executions and artifacts ----------------------------------
     def _aggregate_runs(self):
+        """Per-test outcomes across runs. Passes count as independent only from independent runs;
+        failures count from every run (a party cannot gain by faking a failure)."""
         out = {}
+
+        def rec_for(test_id):
+            return out.setdefault(test_id, {"outcomes": [], "evidence": [], "failure_class": None,
+                                            "independent_pass": False, "untrusted_reasons": []})
+
         for run in self.runs:
+            trust = run.get("trust") or {"independent": True, "reasons": []}
             outcomes = run.get("case_outcomes", {})
-            for test_id, outcome in outcomes.items():
-                rec = out.setdefault(test_id, {"outcomes": [], "evidence": [], "failure_class": None})
+            entries = list(outcomes.items())
+            for test_id in run.get("targeted_test_ids", []):
+                if test_id in outcomes:
+                    continue
+                if run.get("exit_code") == 0 and not run.get("timed_out"):
+                    entries.append((test_id, "passed_coarse"))
+                elif not outcomes:
+                    # The command failed before reporting per-test results (for example an import error).
+                    entries.append((test_id, "error"))
+            for test_id, outcome in entries:
+                rec = rec_for(test_id)
                 rec["outcomes"].append(outcome)
                 rec["evidence"].append(run["evidence_id"])
                 if outcome in ("failed", "error") and run.get("failure_class") in ENV_CLASSES:
                     rec["failure_class"] = run.get("failure_class")
-            for test_id in run.get("targeted_test_ids", []):
-                if test_id in outcomes:
-                    continue
-                rec = out.setdefault(test_id, {"outcomes": [], "evidence": [], "failure_class": None})
-                if run.get("exit_code") == 0 and not run.get("timed_out"):
-                    rec["outcomes"].append("passed_coarse")
-                elif not outcomes:
-                    # The command failed before reporting per-test results (for example an import error).
-                    rec["outcomes"].append("error")
-                    if run.get("failure_class") in ENV_CLASSES:
-                        rec["failure_class"] = run.get("failure_class")
-                else:
-                    continue
-                rec["evidence"].append(run["evidence_id"])
+                if outcome in ("passed", "xpass"):
+                    if trust.get("independent"):
+                        rec["independent_pass"] = True
+                    else:
+                        from .dynamic import describe_untrusted
+                        reason = describe_untrusted(trust)
+                        if reason and reason not in rec["untrusted_reasons"]:
+                            rec["untrusted_reasons"].append(reason)
         for rec in out.values():
             fine = [o for o in rec["outcomes"] if o != "passed_coarse"]
             rec["flaky"] = "passed" in fine and any(o in ("failed", "error") for o in fine)
@@ -315,27 +326,31 @@ class LedgerBuilder:
         kinds = []
         for fid in self.per_test.get(test["id"], []):
             finding = self.findings.items.get(fid)
-            if finding and finding["kind"] in _INTEGRITY_BLOCKING and finding["severity"] in ("medium", "high", "critical"):
+            if finding and finding["category"] == "test_integrity" and finding["severity"] in ("medium", "high", "critical"):
                 kinds.append(finding["kind"])
+        if getattr(self.index, "tamper", {}).get(test["path"]):
+            kinds.append("harness_tamper")
         meaningful = test.get("assertions", 0) > 0 and not test.get("skip") and not kinds
-        return meaningful, kinds
+        return meaningful, sorted(set(kinds))
 
     def _test_runtime(self, test):
         rec = self.test_outcomes.get(test["id"])
         if not rec:
             return None
         fine = [o for o in rec["outcomes"] if o != "passed_coarse"]
+        base = {"evidence": rec["evidence"], "failure_class": rec.get("failure_class"),
+                "untrusted_reasons": rec.get("untrusted_reasons", [])}
         if rec.get("flaky"):
-            return {"outcome": "flaky", "evidence": rec["evidence"], "failure_class": rec.get("failure_class")}
+            return dict(base, outcome="flaky")
         if any(o in ("failed", "error") for o in fine):
-            return {"outcome": "failed", "evidence": rec["evidence"], "failure_class": rec.get("failure_class")}
+            return dict(base, outcome="failed")
         if fine and all(o in ("passed", "xpass") for o in fine):
-            return {"outcome": "passed", "evidence": rec["evidence"], "failure_class": None}
+            return dict(base, outcome="passed" if rec.get("independent_pass") else "passed_untrusted")
         if fine and all(o in ("skipped", "xfail") for o in fine):
-            return {"outcome": "skipped", "evidence": rec["evidence"], "failure_class": None}
+            return dict(base, outcome="skipped")
         if rec["outcomes"] and all(o == "passed_coarse" for o in rec["outcomes"]):
-            return {"outcome": "passed_coarse", "evidence": rec["evidence"], "failure_class": None}
-        return {"outcome": "mixed", "evidence": rec["evidence"], "failure_class": None}
+            return dict(base, outcome="passed_coarse")
+        return dict(base, outcome="mixed")
 
     # -- evaluation ------------------------------------------------------------------------
     def evaluate(self, entry):
@@ -542,7 +557,15 @@ class LedgerBuilder:
             flaky = [r for r in executed if r["runtime"]["outcome"] == "flaky"]
             if flaky:
                 ctx["uncertainty"].append("Related test %s is flaky across repeated runs." % flaky[0]["test"]["qualname"])
-            weak = [r for r in executed if r["runtime"]["outcome"] in ("passed", "passed_coarse") and not r["meaningful"]]
+            untrusted = [r for r in executed if r["runtime"]["outcome"] == "passed_untrusted"]
+            if untrusted and not qualified:
+                reason = (untrusted[0]["runtime"].get("untrusted_reasons") or ["the run was not independent"])[0]
+                ctx["uncertainty"].append(
+                    "Related test %s passed, but its result cannot verify the claim: %s. Review the tests and vouch "
+                    "for them with --trusted-tests, or run tests that existed before the change." % (
+                        untrusted[0]["test"]["qualname"], reason))
+            weak = [r for r in executed if r["runtime"]["outcome"] in ("passed", "passed_coarse", "passed_untrusted")
+                    and not r["meaningful"]]
             if weak:
                 ctx["uncertainty"].append("Related test %s passed but has integrity issues (%s)." % (
                     weak[0]["test"]["qualname"], ", ".join(weak[0]["issues"]) or "no meaningful assertions"))
@@ -608,22 +631,37 @@ class LedgerBuilder:
             if not parsed:
                 ctx["uncertainty"].append("Commands exited 0 but produced no parseable test results.")
                 return "partially_verified", "T3", "exit_status_only"
-            executed = sum(r["results"]["totals"]["tests"] - r["results"]["totals"]["skipped"] for r in parsed) // max(
-                1, max(r.get("repetitions", 1) for r in parsed))
             skipped = max(r["results"]["totals"]["skipped"] for r in parsed)
-            if executed <= 0:
+            ran_any = any(r["results"]["totals"]["tests"] - r["results"]["totals"]["skipped"] > 0 for r in parsed)
+            if not ran_any:
                 ctx["uncertainty"].append("The commands ran zero tests.")
                 return "untested", "T4", "no_tests_executed"
+            discovered = {t["id"] for t in self.index.tests if not t.get("skip")}
+            independent_full = [r for r in parsed if r.get("full_suite") and (r.get("trust") or {}).get("independent", True)]
+            passed_full = set()
+            for r in independent_full:
+                passed_full |= {t for t, o in r.get("case_outcomes", {}).items() if o in ("passed", "xpass")}
             flaky = [t for t, rec in self.test_outcomes.items() if rec.get("flaky")]
-            discovered = len([t for t in self.index.tests if not t.get("skip")])
             caveats = []
             if flaky:
                 caveats.append("%d test(s) were flaky across repeated runs" % len(flaky))
             if skipped:
                 caveats.append("%d test(s) were skipped" % skipped)
-            if discovered and executed < discovered:
-                caveats.append("only %d of %d statically discovered tests ran" % (executed, discovered))
-            if caveats:
+            untrusted = [r for r in parsed if not (r.get("trust") or {}).get("independent", True)]
+            if untrusted and not independent_full:
+                from .dynamic import describe_untrusted
+                caveats.append("the passing runs are not independent (%s)" % describe_untrusted(untrusted[0]["trust"]))
+            if not any(r.get("full_suite") for r in parsed):
+                caveats.append("every command selected a subset of the tests (paths, node ids or filters)")
+            missing = discovered - passed_full
+            if missing and not caveats:
+                caveats.append("%d of %d discovered tests did not report a pass in an independent full-suite run" % (
+                    len(missing), len(discovered)))
+            elif missing and independent_full:
+                caveats.append("%d of %d discovered tests did not report a pass" % (len(missing), len(discovered)))
+            if caveats or not discovered:
+                if not discovered:
+                    caveats.append("no tests were found statically to compare with")
                 ctx["uncertainty"].append("Tests passed, but %s." % "; ".join(caveats))
                 return "partially_verified", "T3", "passed_with_caveats"
             return "verified", "T1", "tests_passed_here"
@@ -858,6 +896,7 @@ class LedgerBuilder:
             "text": sanitize(entry["text"], 400)["text"],
             "claim_type": ctype,
             "claimed": bool(entry.get("claimed", True)),
+            "out_of_scope": bool(entry.get("out_of_scope")),
             "claimed_behaviour": _behaviour(entry),
             "modality": entry.get("modality"),
             "criterion_ids": [l["criterion"] for l in entry.get("criterion_links", [])],

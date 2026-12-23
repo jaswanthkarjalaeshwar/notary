@@ -153,7 +153,7 @@
           ]
         },
         "sha256": {"type": ["string", "null"]},
-        "provenance": {"enum": ["observed", "agent_supplied", "user_supplied"]},
+        "provenance": {"enum": ["observed", "agent_supplied", "user_supplied", "agent_controlled"]},
         "method": {"type": "string"},
         "summary": {"type": "string"}
       }

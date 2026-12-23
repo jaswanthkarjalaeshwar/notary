@@ -83,6 +83,8 @@ class RepoIndex:
         self.entry_files = set()
         self.aliases = []
         self.package_json = {}
+        self.tamper = {}
+        self.tracked_listing = False
 
     # -- building --------------------------------------------------------------
     def build(self, listed=None, tracked=False):
@@ -118,7 +120,28 @@ class RepoIndex:
                 self._add_js(rel)
         self._entries()
         self._link()
+        self._conftest_fixtures()
         return self
+
+    def _conftest_fixtures(self):
+        """Apply patches installed by conftest.py fixtures to the tests they cover."""
+        for rel, analysis in self.py.items():
+            if not rel.endswith("conftest.py") or not analysis.fixtures:
+                continue
+            folder = rel[: -len("conftest.py")]
+            for test in self.tests:
+                if not test["path"].startswith(folder) or test.get("language") != "python":
+                    continue
+                params = set(test.get("fixture_params", []))
+                for name, fixture in analysis.fixtures.items():
+                    if not (fixture["autouse"] or name in params):
+                        continue
+                    for target in fixture["targets"]:
+                        if target not in test["mocked_targets"]:
+                            test["mocked_targets"].append(target)
+                        leaf = target.split(".")[-1]
+                        if len(leaf) >= 3 and leaf in test.get("calls", []) and target not in test["mocks_unit"]:
+                            test["mocks_unit"].append(target)
 
     def _read_code(self, rel):
         data = self.fs.read(rel)
@@ -183,6 +206,8 @@ class RepoIndex:
             self.routes.append(route)
         for name in analysis.names_used:
             self.name_files.setdefault(name, set()).add(rel)
+        if getattr(analysis, "tamper", None):
+            self.tamper.setdefault(rel, []).extend(analysis.tamper)
 
     def _aliases(self):
         for rel, text in self.configs.items():

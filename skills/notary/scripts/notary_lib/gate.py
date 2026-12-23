@@ -15,6 +15,9 @@ import os
 from .common import InputError, UsageError, decode_text, severity_at_least, sha256_bytes
 from .ledger import EXECUTION_RULES, RULE_STATUS, STATUSES
 
+BEHAVIOURAL = {"implemented", "fixed", "refactored", "other", "tests_added", "tests_pass", "integrated", "performance"}
+STATIC_VERIFIED_RULES = {"A2", "D2", "R2"}
+
 DECISIONS = ("ready", "ready_with_exceptions", "not_ready", "insufficient_evidence")
 STATEMENT = "Advisory only. notary never deploys, merges or approves a release."
 DEFAULT_POLICY = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -113,15 +116,32 @@ def consistency_issues(entries, evidence_by_id):
             issues[entry.get("id")] = "%s cites evidence that is not in the ledger (%s)" % (label, missing[0])
             continue
         if status == "verified" and rule in EXECUTION_RULES:
-            kinds = {evidence_by_id[e].get("kind") for e in cited}
-            provenance = {evidence_by_id[e].get("provenance") for e in cited if evidence_by_id[e].get("kind") == "independent_test_execution"}
-            if "independent_test_execution" not in kinds or provenance - {"observed"}:
-                issues[entry.get("id")] = "%s is verified by rule %s without execution evidence observed by notary" % (label, rule)
+            observed = [e for e in cited if evidence_by_id[e].get("kind") == "independent_test_execution"
+                        and evidence_by_id[e].get("provenance") == "observed"]
+            if not observed:
+                issues[entry.get("id")] = ("%s is verified by rule %s without independent execution evidence observed "
+                                           "by notary" % (label, rule))
+        if rule == "G1" and entry.get("claimed") is not False:
+            issues[entry.get("id")] = "%s uses rule G1 (not claimed) but is marked as claimed" % label
+        if rule == "G2" and entry.get("out_of_scope") is not True:
+            issues[entry.get("id")] = "%s uses rule G2 (out of scope) but is not marked out of scope" % label
     return issues
 
 
-def decide(entries, findings, security_events, policy, policy_ref, evidence_by_id=None):
+def decide(entries, findings, security_events, policy, policy_ref, evidence_by_id=None, ledger_verified=True):
     evidence_by_id = evidence_by_id if evidence_by_id is not None else {}
+    result = _decide(entries, findings, security_events, policy, policy_ref, evidence_by_id)
+    result["ledger_verified"] = bool(ledger_verified)
+    if not ledger_verified:
+        result["unverified_decision"] = result["decision"]
+        result["decision"] = "insufficient_evidence"
+        result["reasons"].insert(0, "The ledger was not checked against its manifest and the repository, so it is "
+                                    "untrusted input. Re-run verify, or pass --manifest and --repo so notary can confirm "
+                                    "the hashes and the repository fingerprint.")
+    return result
+
+
+def _decide(entries, findings, security_events, policy, policy_ref, evidence_by_id):
     inconsistent = consistency_issues(entries, evidence_by_id)
     effective = []
     for entry in entries:
@@ -185,7 +205,15 @@ def decide(entries, findings, security_events, policy, policy_ref, evidence_by_i
             reasons.append("%s %s has status %s, which the policy does not accept." % (
                 e.get("source", "").replace("_", " "), e.get("label"), s))
             return result
-    verified = sum(1 for _, s in considered if s == "verified")
+    behavioural = [e for e, s in considered if e.get("claim_type") in BEHAVIOURAL]
+    executed = [e for e, s in considered if s == "verified" and e.get("rule") in EXECUTION_RULES]
+    if behavioural and not executed:
+        result["decision"] = "insufficient_evidence"
+        reasons.append("No item is verified by an independent test run in this verification, so the behavioural "
+                       "claims (%s) rest on static evidence only." % ", ".join(e.get("label") or "" for e in behavioural[:6]))
+        return result
+    verified = sum(1 for e, s in considered if s == "verified" and not (
+        e.get("rule") in STATIC_VERIFIED_RULES and e.get("claim_type") in BEHAVIOURAL))
     ratio = verified / len(considered)
     if exceptions and ratio < ie["min_verified_ratio"]:
         result["decision"] = "insufficient_evidence"
@@ -196,6 +224,12 @@ def decide(entries, findings, security_events, policy, policy_ref, evidence_by_i
         result["decision"] = "insufficient_evidence"
         reasons.append("%d exceptions exceed the policy maximum of %d." % (len(exceptions), ex["max_exceptions"]))
         return result
+    modified = [ev for ev in security_events if ev.get("kind") == "repository_modified_during_execution"]
+    if modified:
+        exceptions.append({"entry": None, "id": None, "status": "security_event",
+                           "reason": "repository_modified_during_execution",
+                           "uncertainty": "The repository changed while tests ran; the executed code may differ from "
+                                          "the analysed code."})
     injected = [ev for ev in security_events if ev.get("kind") == "untrusted_instruction_observed"]
     if not exceptions:
         if injected and policy.get("security", {}).get("instruction_events_downgrade_ready", True):

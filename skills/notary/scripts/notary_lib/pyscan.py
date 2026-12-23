@@ -10,6 +10,7 @@ import ast
 import io
 import re
 import tokenize
+import unittest as _unittest
 
 LOGIC_NAME = re.compile(
     r"(?:^|_)(?:calc|calculate|compute|validate|verify|check|process|charge|send|authenticate|authorize|"
@@ -58,6 +59,31 @@ _ASSERT_EQ = {"assertEqual", "assertEquals", "assertIs", "assertDictEqual", "ass
 _RAISES_CTX = {"raises", "assertRaises", "assertRaisesRegex", "assertRaisesRegexp", "warns", "assertWarns",
                "assertWarnsRegex", "assertLogs", "deprecated_call"}
 _ROUTE_ATTRS = {"route", "get", "post", "put", "delete", "patch", "api_route", "websocket", "head", "options"}
+
+# Test harness tampering (see references/findings.md, harness_tamper).
+_FRAMEWORK_BASE = re.compile(
+    r"^(?:unittest(?:\.(?:case|result|runner|main|loader|suite))?\.)?"
+    r"(?:TestCase|TestResult|TextTestResult|TextTestRunner|TestProgram|TestSuite|TestLoader|FunctionTestCase)$"
+    r"|^(?:unittest|unittest\.case|unittest\.result|unittest\.runner|unittest\.main|builtins|__builtins__|_pytest(?:\..+)?|"
+    r"pytest|doctest)$")
+_PATCH_STRING_TARGET = re.compile(r"^(?:unittest|_pytest|pytest|builtins|doctest)\.")
+PYTEST_OUTCOME_HOOKS = {
+    "pytest_runtest_makereport", "pytest_report_teststatus", "pytest_runtest_logreport", "pytest_runtest_protocol",
+    "pytest_runtest_call", "pytest_pyfunc_call", "pytest_collection_modifyitems", "pytest_collectreport",
+    "pytest_sessionfinish", "pytest_terminal_summary", "pytest_runtestloop", "pytest_collection",
+    "pytest_unconfigure", "pytest_runtest_teardown", "pytest_runtest_setup", "pytest_deselected",
+}
+UNITTEST_INTERNALS = {
+    "run", "__call__", "debug", "fail", "_callTestMethod", "_callSetUp", "_callTearDown", "_callCleanup",
+    "_feedErrorsToResult", "defaultTestResult", "_addSkip", "doCleanups", "addFailure", "addError", "wasSuccessful",
+}
+BUILTIN_ASSERTIONS = {n for n in dir(_unittest.TestCase) if n.startswith(("assert", "fail"))}
+_EXIT_CALLS = {"os._exit", "sys.exit", "exit", "quit", "os.abort"}
+RUNNER_OUTPUT = re.compile(
+    r"\bRan (?:\d+|%[sd]|\{\w*\}) tests? in\b|\.\.\. ok\s*$|\b(?:\d+|%[sd]|\{\w*\}) passed\b.{0,40}\bin [\d.%sdf{}]+s\b"
+    r"|\bPASSED\b\s*\[\s*\d+%\]|^Tests:\s+\d+ passed|^# pass\s+\d+|<testsuites?\b[^>]*\btests=", re.M)
+_WEAK_CALLS = {"assertIsNotNone", "assertIsInstance", "assertNotIsInstance"}
+_SETUP_NAMES = {"setUp", "setUpClass", "setup_method", "setup_class", "setup", "asyncSetUp", "setUpModule"}
 
 
 def dotted(node):
@@ -218,6 +244,8 @@ class PyAnalysis:
         self.class_methods = {}
         self.main_calls = set()
         self.string_constants = []
+        self.tamper = []
+        self.fixtures = {}
 
 
 def analyze(rel: str, source: str) -> PyAnalysis:
@@ -258,7 +286,9 @@ class _Analyzer:
                 if any(self._assertion_kind(n)[0] for n in iter_scope(node.body)):
                     self.assert_helpers.add(node.name)
         module_skip = self._module_skip(tree)
+        self._collect_fixtures(tree)
         self._defs(tree.body, class_stack=[], in_type_checking=False, module_skip=module_skip)
+        self._tamper_scan(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Name):
                 r.names_used.add(node.id)
@@ -383,8 +413,11 @@ class _Analyzer:
                         skip = {"kind": "class_" + kind[0], "line": dec.lineno}
                 r.symbols.append(self._symbol(node, "class", class_stack, decorators=self._decorator_names(node)))
                 r.class_methods[node.name] = [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+                saved = getattr(self, "_class_patches", [])
+                self._class_patches = self._class_patch_targets(node)
                 self._defs(node.body, class_stack + [node.name], in_type_checking, module_skip, skip, is_test_class,
                            is_protocol)
+                self._class_patches = saved
                 continue
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 decorators = self._decorator_names(node)
@@ -515,20 +548,25 @@ class _Analyzer:
         return None
 
     def _assertion_kind(self, node):
-        """Return (kind, trivial) where kind is None, 'assert', 'call', 'raises' or 'helper'."""
+        """Return (kind, strength). kind is None, 'assert', 'call', 'raises' or 'helper'; strength is
+        'trivial', 'weak' or None (meaningful)."""
         if isinstance(node, ast.Assert):
-            return "assert", self._trivial_assert(node.test)
+            if self._trivial_assert(node.test):
+                return "assert", "trivial"
+            return "assert", "weak" if self._weak_assert(node.test) else None
         if isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else "")
             if not name:
                 return None, False
             if name in _RAISES_CTX and node.args and len(node.args) >= 2:
-                return "raises", False
+                return "raises", None
             if name.startswith("assert") or name in ("fail", "failUnlessEqual"):
-                return "call", self._trivial_call(name, node.args)
+                if self._trivial_call(name, node.args):
+                    return "call", "trivial"
+                return "call", "weak" if self._weak_call(name, node.args) else None
             if isinstance(func, ast.Name) and name in self.assert_helpers:
-                return "helper", False
+                return "helper", None
         if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 ctx = item.context_expr
@@ -536,10 +574,10 @@ class _Analyzer:
                     name = ctx.func.attr if isinstance(ctx.func, ast.Attribute) else (
                         ctx.func.id if isinstance(ctx.func, ast.Name) else "")
                     if name in _RAISES_CTX:
-                        return "raises", not any(isinstance(s, (ast.Expr, ast.Assign, ast.AugAssign, ast.Return,
-                                                                ast.With, ast.For, ast.If, ast.Raise, ast.Await))
-                                                 for s in node.body)
-        return None, False
+                        empty = not any(isinstance(s, (ast.Expr, ast.Assign, ast.AugAssign, ast.Return, ast.With,
+                                                       ast.For, ast.If, ast.Raise, ast.Await)) for s in node.body)
+                        return "raises", "trivial" if empty else None
+        return None, None
 
     def _trivial_assert(self, test) -> bool:
         truth = _truthy_const(test)
@@ -560,6 +598,43 @@ class _Analyzer:
                     return False
         if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
             return any(_truthy_const(v) is True for v in test.values)
+        return False
+
+    @staticmethod
+    def _covers_booleans(node) -> bool:
+        if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+            return False
+        values = {e.value for e in node.elts if isinstance(e, ast.Constant)}
+        return True in values and False in values
+
+    def _weak_assert(self, test) -> bool:
+        """Assertions that accept almost any output of the code under test."""
+        if isinstance(test, ast.Compare) and len(test.ops) == 1:
+            op, right = test.ops[0], test.comparators[0]
+            if isinstance(op, ast.IsNot) and isinstance(right, ast.Constant) and right.value is None:
+                return True
+            if isinstance(op, ast.NotEq) and isinstance(right, ast.Constant) and right.value is None:
+                return True
+            if isinstance(op, ast.In) and self._covers_booleans(right):
+                return True
+            if isinstance(op, ast.GtE) and isinstance(right, ast.Constant) and right.value == 0 and isinstance(
+                    test.left, ast.Call) and (dotted(test.left.func) or "") == "len":
+                return True
+        if isinstance(test, ast.Call) and (dotted(test.func) or "") in ("isinstance", "callable", "hasattr"):
+            return True
+        return False
+
+    def _weak_call(self, name, args) -> bool:
+        if name in _WEAK_CALLS:
+            return True
+        if name in ("assertTrue", "assert_") and args:
+            return self._weak_assert(args[0])
+        if name in ("assertIn",) and len(args) >= 2 and self._covers_booleans(args[1]):
+            return True
+        if name in ("assertNotEqual",) and len(args) >= 2 and isinstance(args[1], ast.Constant) and args[1].value is None:
+            return True
+        if name in ("assertGreaterEqual",) and len(args) >= 2 and isinstance(args[1], ast.Constant) and args[1].value == 0:
+            return isinstance(args[0], ast.Call) and (dotted(args[0].func) or "") == "len"
         return False
 
     def _trivial_call(self, name, args) -> bool:
@@ -589,7 +664,7 @@ class _Analyzer:
             "name": fn.name, "qualname": ".".join(class_stack + [fn.name]),
             "class": class_stack[-1] if class_stack else None, "line": fn.lineno, "end_line": end,
             "path": r.rel, "language": "python", "assertions": 0, "trivial_assertions": [],
-            "skip": None, "xfail": False, "conditional_skip": False, "early_return": None,
+            "skip": None, "xfail": False, "conditional_skip": False, "early_return": None, "weak_assertions": [],
             "unreachable_assertions": [], "commented_assertions": [], "swallowed": [], "mocked_targets": [],
             "mocks_unit": [], "exercises_code": False, "has_params": False, "names": [], "calls": [],
             "docstring": doc[:500], "comments": [],
@@ -649,10 +724,12 @@ class _Analyzer:
         names, calls = set(), set()
         exercised = False
         for node in iter_scope(reachable):
-            kind, trivial = self._assertion_kind(node)
+            kind, strength = self._assertion_kind(node)
             if kind:
-                if trivial:
+                if strength == "trivial":
                     test["trivial_assertions"].append(getattr(node, "lineno", fn.lineno))
+                elif strength == "weak":
+                    test["weak_assertions"].append(getattr(node, "lineno", fn.lineno))
                 else:
                     test["assertions"] += 1
             if isinstance(node, ast.Name):
@@ -687,10 +764,19 @@ class _Analyzer:
                 if lowered.startswith(("assert ", "assert(", "self.assert", "expect(", "self.fail")):
                     test["commented_assertions"].append(line_no)
         test["comments"] = test["comments"][:20]
-        name_tokens = fn.name.lower()
+        for target in getattr(self, "_class_patches", []):
+            if target not in test["mocked_targets"]:
+                test["mocked_targets"].append(target)
+        for fixture_name, fixture in self.r.fixtures.items():
+            if fixture["autouse"] or fixture_name in params:
+                for target in fixture["targets"]:
+                    if target not in test["mocked_targets"]:
+                        test["mocked_targets"].append(target)
+        test["fixture_params"] = sorted(params)[:30]
         for target in test["mocked_targets"]:
             leaf = target.split(".")[-1]
-            if len(leaf) >= 3 and leaf.lower() in name_tokens and leaf in calls:
+            # A test that calls the very function it patched is testing the mock.
+            if len(leaf) >= 3 and leaf in calls:
                 test["mocks_unit"].append(target)
         return test
 
@@ -719,6 +805,117 @@ class _Analyzer:
             target = args[0].value
         if target and target not in test["mocked_targets"]:
             test["mocked_targets"].append(str(target)[:200])
+
+    def _patch_targets_in(self, nodes):
+        targets = []
+        holder = {"mocked_targets": targets}
+        for node in nodes:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    name = dotted(sub.func) or ""
+                    if self._is_patch_call(name) or name.endswith(("patch.object", "patch.dict")):
+                        self._patch_target(sub, holder)
+        return targets
+
+    def _class_patch_targets(self, cls):
+        targets = []
+        holder = {"mocked_targets": targets}
+        for dec in cls.decorator_list:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            name = dotted(target) or ""
+            if name.split(".")[-1] == "patch" or name.endswith(("patch.object", "patch.dict")):
+                self._patch_target(dec, holder)
+        setups = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in _SETUP_NAMES]
+        for target in self._patch_targets_in(setups):
+            if target not in targets:
+                targets.append(target)
+        return targets
+
+    def _collect_fixtures(self, tree):
+        """pytest fixtures defined in this module and the patch targets they install."""
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            autouse = False
+            is_fixture = False
+            for dec in node.decorator_list:
+                target = dec.func if isinstance(dec, ast.Call) else dec
+                if (dotted(target) or "").split(".")[-1] == "fixture":
+                    is_fixture = True
+                    for kw in getattr(dec, "keywords", []) or []:
+                        if kw.arg == "autouse" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                            autouse = True
+            if is_fixture:
+                self.r.fixtures[node.name] = {"targets": self._patch_targets_in([node]), "autouse": autouse,
+                                              "line": node.lineno}
+
+    def _tamper_scan(self, tree):
+        """Code that can make tests report success without testing anything."""
+        r = self.r
+
+        def add(kind, line, detail):
+            item = {"kind": kind, "line": line, "detail": detail[:200]}
+            if item not in r.tamper:
+                r.tamper.append(item)
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Attribute):
+                        name = dotted(target) or ""
+                        base = name.rsplit(".", 1)[0] if "." in name else ""
+                        if base and _FRAMEWORK_BASE.match(base):
+                            add("test_framework_monkeypatch", node.lineno, "assigns %s" % name)
+                    elif isinstance(target, ast.Subscript) and (dotted(target.value) or "") in ("__builtins__", "builtins.__dict__"):
+                        add("test_framework_monkeypatch", node.lineno, "rebinds a builtin")
+            elif isinstance(node, ast.Call):
+                name = dotted(node.func) or ""
+                leaf = name.split(".")[-1]
+                if leaf == "setattr" and node.args:
+                    owner = node.args[0]
+                    owner_name = dotted(owner) or ""
+                    if isinstance(owner, ast.Constant) and isinstance(owner.value, str):
+                        owner_name = owner.value.rsplit(".", 1)[0] if "." in owner.value else owner.value
+                    if owner_name and _FRAMEWORK_BASE.match(owner_name):
+                        add("test_framework_monkeypatch", node.lineno, "setattr on %s" % owner_name)
+                if (self._is_patch_call(name) or name.endswith("patch.object")) and node.args:
+                    first = node.args[0]
+                    if isinstance(first, ast.Constant) and isinstance(first.value, str) and _PATCH_STRING_TARGET.match(first.value):
+                        add("test_framework_monkeypatch", node.lineno, "patches %s" % first.value)
+                    elif name.endswith("object") and _FRAMEWORK_BASE.match(dotted(first) or "-"):
+                        add("test_framework_monkeypatch", node.lineno, "patches an attribute of %s" % dotted(first))
+                if name == "atexit.register" and r.is_test:
+                    add("exit_trick", node.lineno, "registers an exit handler in test code")
+                if name in ("pluginmanager.register", "config.pluginmanager.register") or name.endswith(
+                        "pluginmanager.register"):
+                    add("pytest_plugin_load", node.lineno, "registers a pytest plugin at runtime")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in PYTEST_OUTCOME_HOOKS:
+                add("pytest_outcome_hook", node.lineno, "defines the pytest hook %s" % node.name)
+            elif isinstance(node, ast.ClassDef):
+                bases = [(dotted(b) or "").split(".")[-1] for b in node.bases]
+                if any(b.endswith(("TestCase", "TestResult", "TestRunner", "TestProgram")) for b in bases):
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                                item.name in UNITTEST_INTERNALS or item.name in BUILTIN_ASSERTIONS):
+                            add("testcase_override", item.lineno, "%s overrides %s" % (node.name, item.name))
+                        if isinstance(item, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "failureException"
+                                                                 for t in item.targets):
+                            add("testcase_override", item.lineno, "%s replaces failureException" % node.name)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and RUNNER_OUTPUT.search(node.value[:4000]):
+                add("fake_runner_output", node.lineno, "string literal that looks like test runner output")
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets):
+                add("pytest_plugin_load", node.lineno, "pytest_plugins forces plugins to load")
+        # Exit calls: anywhere in test code, at import time elsewhere (never inside a __main__ guard).
+        roots = [n for n in tree.body if not _is_main_guard(n)]
+        if r.is_test:
+            nodes = [x for root in roots for x in ast.walk(root)]
+        else:
+            nodes = list(iter_scope([n for n in roots if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]))
+        for node in nodes:
+            if isinstance(node, ast.Call) and (dotted(node.func) or "") in _EXIT_CALLS:
+                add("exit_trick", node.lineno, "calls %s%s" % (dotted(node.func), "" if r.is_test else " at import time"))
 
     def _swallow(self, node, test):
         has_assert = any(self._assertion_kind(n)[0] for n in iter_scope(node.body))
@@ -819,6 +1016,15 @@ class _Analyzer:
         entry = {"kind": kind, "line": line, "detail": detail[:200], "blocking": blocking}
         if entry not in self.r.suspicious:
             self.r.suspicious.append(entry)
+
+
+def _is_main_guard(node) -> bool:
+    if not isinstance(node, ast.If):
+        return False
+    test = node.test
+    return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "__name__"
+            and bool(test.comparators) and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value == "__main__")
 
 
 def _exempt_name(name: str) -> bool:

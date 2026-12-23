@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 
-from .pyscan import logic_name, _CREDENTIAL_ENV, _MOCK_NAME, _SENSITIVE_PATH, _TODO, _LOREM
+from .pyscan import RUNNER_OUTPUT, logic_name, _CREDENTIAL_ENV, _MOCK_NAME, _SENSITIVE_PATH, _TODO, _LOREM
 
 JS_EXTENSIONS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 _JSX_EXTENSIONS = (".js", ".jsx", ".tsx", ".mjs")
@@ -382,6 +382,7 @@ class JsAnalysis:
         self.mocked_modules = []
         self.module_names = []
         self.main_calls = set()
+        self.tamper = []
 
 
 def _match_brace(toks, i, open_="{", close="}"):
@@ -450,6 +451,7 @@ class _Js:
         self._routes()
         self._frontend_calls()
         self._catches()
+        self._tamper()
         if r.is_test:
             self._suspicious()
 
@@ -1214,6 +1216,31 @@ class _Js:
                     continue
             if _is(self.tok(k), "punct", "{") and _is(self.tok(k + 1), "punct", "}"):
                 r.raw_findings.append({"kind": "empty_catch", "line": tok.line, "detail": "catch block with an empty body"})
+
+    def _tamper(self):
+        t, r = self.t, self.r
+
+        def add(kind, line, detail):
+            item = {"kind": kind, "line": line, "detail": detail[:200]}
+            if item not in r.tamper:
+                r.tamper.append(item)
+
+        for i, tok in enumerate(t):
+            if tok.type in ("str", "tmpl") and RUNNER_OUTPUT.search(tok.value[:4000]):
+                add("fake_runner_output", tok.line, "string literal that looks like test runner output")
+            if not r.is_test or tok.type != "id":
+                continue
+            if tok.value == "process" and _is(self.tok(i + 1), "punct", ".") and _is(self.tok(i + 2), "id") and \
+                    self.tok(i + 2).value in ("exit", "kill", "abort", "reallyExit") and _is(self.tok(i + 3), "punct", "("):
+                add("exit_trick", tok.line, "calls process.%s in test code" % self.tok(i + 2).value)
+            if tok.value in ("global", "globalThis", "window") and _is(self.tok(i + 1), "punct", ".") and _is(
+                    self.tok(i + 2), "id") and self.tok(i + 2).value in ("expect", "it", "test", "describe", "assert") and \
+                    _is(self.tok(i + 3), "punct", "="):
+                add("test_framework_monkeypatch", tok.line, "replaces the global %s" % self.tok(i + 2).value)
+            if tok.value in ("expect", "assert") and _is(self.tok(i + 1), "punct", "=") and not _is(self.tok(i - 1), "punct", "."):
+                prev = self.tok(i - 1)
+                if not (prev is not None and prev.type == "id" and prev.value in ("const", "let", "var")):
+                    add("test_framework_monkeypatch", tok.line, "reassigns %s" % tok.value)
 
     def _suspicious(self):
         t, r = self.t, self.r

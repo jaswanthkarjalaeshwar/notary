@@ -47,7 +47,7 @@ class MinimumReleaseCapability(NotaryTestCase):
     @unittest.skipUnless(HAVE_GIT, "git is required")
     def test_dynamic_ledger_for_delivered_change(self):
         sc = self.scenario("delivered")
-        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc))
+        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc, trusted=["tests"]))
         self._check_ledger(report, executed=True)
         self.assertEqual(report["gate"]["decision"], "ready")
         self.assertEqual(report["gate"]["policy"]["id"], "notary-default")

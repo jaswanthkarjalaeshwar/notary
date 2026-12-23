@@ -10,6 +10,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKILL = os.path.join(ROOT, "skills", "notary")
@@ -26,6 +27,8 @@ import build as fixture_build  # noqa: E402
 import scenarios as fixture_scenarios  # noqa: E402
 
 HAVE_GIT = shutil.which("git") is not None
+ISOLATION_HINTS = ("GITHUB_ACTIONS", "GITLAB_CI", "CIRCLECI", "BUILDKITE", "KUBERNETES_SERVICE_HOST", "container",
+                   "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CI")
 REPORT_SCHEMA = load_schema("report.schema.json")
 
 
@@ -65,7 +68,10 @@ class NotaryTestCase(unittest.TestCase):
         if args and args[0] not in ("capabilities", "manifest") and "--format" not in args:
             args += ["--format", "json"]
         out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        # Hermetic: isolation hints from the host (for example GITHUB_ACTIONS on CI) must not change results.
+        cleared = {k: v for k, v in os.environ.items() if k not in ISOLATION_HINTS}
+        with mock.patch.dict(os.environ, cleared, clear=True), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
             code = cli.main(args)
         text = out.getvalue()
         report = None
@@ -87,8 +93,10 @@ class NotaryTestCase(unittest.TestCase):
         argv += list(extra)
         return self.run_cli(*argv, expect=expect)
 
-    def exec_args(self, sc):
+    def exec_args(self, sc, trusted=None):
         args = ["--allow-exec", "--accept-host-execution"]
+        for path in trusted or []:
+            args += ["--trusted-tests", path]
         for command in sc["commands"]:
             parts = command.split()
             if parts[0] == "python":

@@ -73,6 +73,10 @@ def build_parser():
                    help="run commands on this machine even when no isolated environment is detected")
     p.add_argument("--allow-suspicious-tests", action="store_true",
                    help="run even when the preflight finds suspicious patterns in the tests")
+    p.add_argument("--trusted-tests", action="append", metavar="PATH",
+                   help="test file or folder you reviewed or wrote; its results may verify claims (repeatable)")
+    p.add_argument("--allow-any-command", action="store_true",
+                   help="allow a --command that is not a known test runner (recorded as a warning)")
     p.add_argument("--repeat", type=int, default=1, help="run each command N times (1 to 10) to detect flaky tests")
     p.add_argument("--exec-timeout", type=float, default=300.0, help="timeout per command in seconds")
     p.add_argument("--pass-env", action="append", metavar="NAME", help="pass one more environment variable to commands")

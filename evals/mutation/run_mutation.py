@@ -49,7 +49,8 @@ def _verify(sc, dynamic):
     argv = ["verify", "--repo", sc["repo"], "--criteria", sc["criteria"], "--summary", sc["summary"],
             "--base", "HEAD", "--deterministic", "--format", "json"]
     if dynamic:
-        argv += ["--allow-exec", "--accept-host-execution", "--command", _python_command("tests.test_pricing")]
+        argv += ["--allow-exec", "--accept-host-execution", "--trusted-tests", "tests",
+                 "--command", _python_command("tests.test_pricing")]
     out = io.StringIO()
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         cli.main(argv)

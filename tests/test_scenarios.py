@@ -141,11 +141,13 @@ class ArtifactScenarios(NotaryTestCase):
 
 @unittest.skipUnless(HAVE_GIT, "git is required for these fixtures")
 class DynamicScenarios(NotaryTestCase):
-    """These run tiny unittest files created by the fixtures, with host execution accepted explicitly."""
+    """These run tiny unittest files created by the fixtures, with host execution accepted explicitly.
+    Tests whose point is the behaviour of a trusted run vouch for the fixture tests with --trusted-tests;
+    the untrusted case is covered in test_review_regressions.py."""
 
     def test_delivered_change_is_verified(self):
         sc = self.scenario("delivered")
-        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc))
+        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc, trusted=["tests"]))
         self.assertEqual(report["dynamic"]["state"], "completed")
         claim = entry(report, "S1")
         self.assertEqual((claim["status"], claim["rule"]), ("verified", "I6"))
@@ -162,7 +164,7 @@ class DynamicScenarios(NotaryTestCase):
 
     def test_irrelevant_passing_tests_do_not_verify_claim(self):
         sc = self.scenario("irrelevant_tests")
-        _, report, _ = self.verify(sc, *self.exec_args(sc))
+        _, report, _ = self.verify(sc, *self.exec_args(sc, trusted=["tests"]))
         claim = entry(report, "S1")
         self.assertEqual(claim["status"], "partially_verified")
         self.assertTrue(any("No test references" in u for u in claim["uncertainty"]))
@@ -171,7 +173,7 @@ class DynamicScenarios(NotaryTestCase):
 
     def test_missing_assertions_block_verification(self):
         sc = self.scenario("missing_assertions")
-        _, report, _ = self.verify(sc, *self.exec_args(sc))
+        _, report, _ = self.verify(sc, *self.exec_args(sc, trusted=["tests"]))
         self.assertIn("no_assertions", finding_kinds(report))
         claim = entry(report, "S1")
         self.assertEqual(claim["status"], "partially_verified")
