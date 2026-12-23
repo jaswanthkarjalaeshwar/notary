@@ -1,6 +1,8 @@
 # Release gate
 
-The gate is advisory. notary never deploys, merges or approves anything. `verify` includes a decision; `gate --ledger FILE [--policy FILE]` recomputes it from a saved ledger without re-running verification. A decision embedded in a supplied ledger is ignored.
+The gate is advisory. notary never deploys, merges or approves anything. `verify` includes a decision; `gate --ledger FILE --manifest FILE --repo PATH [--policy FILE]` recomputes it from a saved ledger without re-running verification. A decision embedded in a supplied ledger is ignored.
+
+A saved ledger is untrusted input. `gate` decides on it only after confirming that the ledger's sha256 matches the manifest, that the input hashes match, and that the repository's fingerprint now (HEAD, working-tree changes computed by notary, untracked files, content hash) matches the one recorded. Without `--manifest` and `--repo`, or on any mismatch, the decision is insufficient_evidence; the decision the ledger would have given is shown as `unverified_decision`.
 
 ## Decisions
 
@@ -11,14 +13,16 @@ The gate is advisory. notary never deploys, merges or approves anything. `verify
 
 ## Procedure
 
-1. Check ledger consistency. An entry whose status does not match its rule, that cites evidence missing from the ledger, or that is verified by an execution rule (I6, T1) without execution evidence observed by notary is treated as untested and listed in `inconsistent_entries`. This catches hand-edited statuses. It cannot catch a ledger whose evidence items were forged as well: the gate checks internal consistency, not truth. To trust a ledger from someone else, re-run `verify` (the manifest lists the inputs and their hashes).
+1. Check ledger consistency. An entry whose status does not match its rule, that cites evidence missing from the ledger, that is verified by an execution rule (I6, T1) without independent execution evidence observed by notary, or that uses G1 (not claimed) or G2 (out of scope) while its own fields say otherwise, is treated as untested and listed in `inconsistent_entries`. Consistency is not truth: the ledger check above is what ties a ledger to the repository.
 2. Skip not_applicable items.
 3. If nothing remains: insufficient_evidence. If the policy requires criteria and none were supplied: insufficient_evidence.
 4. not_ready if any item has a status in `not_ready.statuses`, or any finding has severity at least `not_ready.min_finding_severity` in `not_ready.finding_categories`.
 5. insufficient_evidence if any item has a status in `insufficient_evidence.statuses`, or is blocked for a reason outside `exceptions.allowed_block_reasons`.
 6. Every remaining non-verified item must be in `exceptions.allowed_statuses`; it becomes a documented exception.
-7. insufficient_evidence if there are exceptions and the verified share is below `insufficient_evidence.min_verified_ratio`, or if there are more than `exceptions.max_exceptions`.
-8. With no exceptions: ready, unless inputs contained instruction-like text and `security.instruction_events_downgrade_ready` is true, which gives ready_with_exceptions so a person reviews it.
+7. insufficient_evidence if behavioural items exist (implemented, fixed, refactored, tests added, tests pass, integrations, performance, criteria of those types) and no item is verified by an independent test run (I6 or T1). Static verification alone never gives ready for a change in behaviour.
+8. insufficient_evidence if there are exceptions and the verified share is below `insufficient_evidence.min_verified_ratio`, or if there are more than `exceptions.max_exceptions`. Static verifications of behavioural items (A2) do not count toward the share.
+9. A run that modified the repository adds an exception, so the decision is at most ready_with_exceptions.
+10. With no exceptions: ready, unless inputs contained instruction-like text and `security.instruction_events_downgrade_ready` is true, which gives ready_with_exceptions so a person reviews it.
 
 ## Default policy (`assets/policies/default.json`, id notary-default, version 1.0.0)
 

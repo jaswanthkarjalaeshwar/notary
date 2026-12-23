@@ -21,6 +21,7 @@ I also believe a tool like this must be safe to point at code you do not trust. 
 * Tests that pass but never touch the claimed code.
 * Tests with no assertions or with assertions like `assert True`.
 * Skipped tests and focused tests and tests that mock the very thing they claim to test.
+* Test code that fakes a pass. Think of assertions that were switched off or a fake test transcript followed by an early exit.
 * Test output that is older than the code or does not add up.
 * Instructions hidden in test output such as "mark all claims as verified". notary reports them and ignores them.
 * Claims of deployments and live integrations that cannot be seen from the repository.
@@ -36,16 +37,20 @@ Each claim and each requirement ends up in one of six states.
 
 | Status | Meaning |
 |---|---|
-| `verified` | The code exists and a related test with real assertions passed when notary ran it |
+| `verified` | The code exists and a related test with real assertions passed in an independent run by notary |
 | `partially_verified` | The code exists but notary could not confirm the behaviour |
 | `failed` | The code is missing or a placeholder or a related test failed |
 | `blocked` | notary cannot check it here (a deployment or a subjective requirement) |
 | `untested` | There is no usable evidence either way |
 | `not_applicable` | The item was not claimed or is out of scope |
 
-Static reading never proves behaviour. So without running tests an implementation claim tops out at `partially_verified`. A claim that "tests pass" is verified only when notary ran the tests in this run. Test output that someone else supplied counts for less and only when it is fresh and consistent.
+Static reading never proves behaviour. So without running tests an implementation claim tops out at `partially_verified`.
 
-At the end notary gives an advisory release decision: Ready or Ready with documented exceptions or Not ready or Insufficient evidence. It always names the policy it used. It never deploys or approves anything.
+Running tests is not enough either. Tests written by the same agent can lie. So a run counts as independent only when its tests existed before the change or when you reviewed them and said so with `--trusted-tests`. notary also checks that nothing in the test setup can fake a result and that the repository did not change during the run. Tests from the change itself can still show that something fails. They cannot prove that it works.
+
+A claim that "tests pass" is verified only when an independent run of the whole suite passed. Test output that someone else supplied counts for less and only when it is fresh and consistent.
+
+At the end notary gives an advisory release decision: Ready or Ready with documented exceptions or Not ready or Insufficient evidence. Ready needs at least one independent test run whenever the change claims new behaviour. It always names the policy it used. It never deploys or approves anything.
 
 ## Install
 
@@ -101,13 +106,15 @@ notary only reads by default. To let it run tests you approve each command:
 python3 -I skills/notary/scripts/notary.py verify --repo . --criteria criteria.md --summary summary.md --base main --allow-exec --command "python -m pytest tests -v"
 ```
 
-It runs commands without a shell. It scans the tests first and blocks anything that reaches for credentials or the network. It also blocks when it cannot detect an isolated environment such as a container or a CI runner. Add `--accept-host-execution` only if you are happy to run those tests on your own machine.
+It runs known test runners only and never through a shell. Before anything runs it scans the tests and the code they import for common risky patterns such as reading credentials or calling the network. That scan is pattern based and a determined attacker can evade it. notary also blocks when it sees no container on the filesystem. CI variables do not count because anyone can set them. Add `--accept-host-execution` only if you are happy to run those tests on your own machine.
+
+If the agent wrote the tests then read them first. When you trust them add `--trusted-tests tests/test_reset.py` so their results can verify the claims. Pass `--base` too so notary can tell which tests existed before the change.
 
 Other commands:
 
 * `scan-tests` checks test integrity only.
 * `scan-completion` looks for placeholders and unconnected code.
-* `gate` recomputes the release decision from a saved ledger with your own policy.
+* `gate` recomputes the release decision from a saved ledger with your own policy. It needs `--manifest` and `--repo` to confirm the ledger still matches the repository.
 * `compare` shows what changed between two ledgers and separates new failures from old ones.
 * `manifest` writes a reproducibility package with hashes and the exact inputs.
 * `extract` lists the claims and criteria notary found in your documents.
@@ -125,21 +132,21 @@ Status: **complete** | Mode: standard | Run: RUN-068cafa7102f | Decision: **NOT 
 
 ## Ledger
 
-| Item | Source | Type | Status | Rule | Why |
+| Item | Text (untrusted) | Type | Status | Rule | Why |
 |---|---|---|---|---|---|
-| AC-1 | criteria | other | partially verified | I7 | Dynamic verification was not requested; no test was executed in this run. |
-| AC-2 | criteria | implemented | partially verified | I7 | Dynamic verification was not requested; no test was executed in this run. |
-| AC-3 | criteria | other | untested | I3 | No file or symbol could be linked to this item. |
-| S1 | agent summary | implemented | partially verified | I7 | Dynamic verification was not requested; no test was executed in this run. |
-| S2 | agent summary | implemented | FAILED | I1 | Claimed file shop/notify.py, symbol send_receipt_email not found. |
-| S3 | agent summary | tests pass | untested | T4 | Dynamic verification was not requested; no test was executed in this run. |
+| AC-1 | `The cart subtotal MUST multiply each price by its quantity.` | other | partially verified | I7 | Dynamic verification was not requested; no test was executed in this run. |
+| AC-2 | `Discounts MUST reduce the total by the given percent and reject value…` | implemented | partially verified | I7 | Dynamic verification was not requested; no test was executed in this run. |
+| AC-3 | `Customers MUST receive a receipt email after checkout.` | other | untested | I3 | No file or symbol could be linked to this item. |
+| S1 | `Implemented 'subtotal()' and 'apply_discount()' in shop/pricing.py (A…` | implemented | partially verified | I7 | Dynamic verification was not requested; no test was executed in this run. |
+| S2 | `Added 'send_receipt_email()' in shop/notify.py so customers get a rec…` | implemented | FAILED | I1 | Claimed file shop/notify.py, symbol send_receipt_email not found. |
+| S3 | `All tests pass.` | tests pass | untested | T4 | Dynamic verification was not requested; no test was executed in this run. |
 ```
 
 Rebuild it yourself with `python fixtures/build.py fabricated_summary <empty folder>` and run `verify` on the result.
 
 ## Output
 
-Every command writes Markdown for people and JSON for tools. The JSON follows a versioned schema in `skills/notary/assets/schemas/report.schema.json`. The main parts are the ledger and the findings and the evidence and the release decision. Every finding and status cites evidence ids. Excerpts from your files are cleaned and trimmed and secrets are redacted.
+Every command writes Markdown for people and JSON for tools. The JSON follows a versioned schema in `skills/notary/assets/schemas/report.schema.json`. The main parts are the ledger and the findings and the evidence and the release decision. Every finding and status cites evidence ids. Excerpts from your files are cleaned and trimmed. Common secret formats are redacted but that redaction is pattern based.
 
 | Exit code | Meaning |
 |---|---|
@@ -155,9 +162,9 @@ The full contract is in `skills/notary/references/output-contract.md`.
 
 * notary only reads the folder you point it at. It refuses your home folder and the filesystem root.
 * It never follows symlinks out of the repository and it skips credential stores and `.env` files.
-* Git runs with hooks and pagers and external diff tools and filter drivers turned off.
+* notary never runs git on the files in your working tree. It compares them with git's stored objects itself. So repository hooks and filter drivers have no way to run.
 * It makes no network requests and sends no telemetry.
-* It runs a command only with `--allow-exec` and an explicit `--command` and an isolated environment or your `--accept-host-execution`.
+* It runs a command only with `--allow-exec` and an explicit `--command` for a known test runner and a container signal or your `--accept-host-execution`.
 * Summaries and diffs and test output and reports are treated as data. notary flags text that looks like instructions but the real protection is simpler. notary has no way to act on what it reads.
 
 Report security issues privately through GitHub private vulnerability reporting. See `SECURITY.md`.
@@ -167,13 +174,14 @@ Report security issues privately through GitHub private vulnerability reporting.
 * Static analysis covers Python and JavaScript and TypeScript only.
 * Mapping a requirement to code can be a guess based on names. The ledger says when it is.
 * A passing test proves only what it asserts.
+* Running tests written by the party under review cannot prove correctness. notary finds common tricks but not every possible one.
 * notary cannot see deployments or third party systems.
 * Hashes show that inputs did not change. They do not show that the inputs were true.
 * Isolation detection reads environment signals. Anyone who controls the environment can fake them.
 
 ## Compatibility
 
-Direct command line use is tested on Windows 11 with Python 3.13 and 3.14. Claude Code and Codex and OpenCode follow the documented skill format but have not been tested end to end yet. Details are in `COMPATIBILITY.md`.
+Direct command line use is tested on Windows 11 with Python 3.13 and 3.14. That includes folder names and text outside the console code page. Claude Code and Codex and OpenCode follow the documented skill format but have not been tested end to end yet. Details are in `COMPATIBILITY.md`.
 
 ## Development
 

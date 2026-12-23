@@ -4,8 +4,8 @@ Labels: Tested (an actual runtime test was executed), Specification-compatible, 
 
 | Runtime | Label | Version | Model | Date | Tested capabilities | Notes |
 |---|---|---|---|---|---|---|
-| Direct CLI on Windows 11 | Tested | Python 3.14.4, git 2.51 | none | 2026-12-17 | every command, static and dynamic verification (host execution accepted explicitly), standalone copy under a path with spaces and non-ASCII characters | full unittest suite |
-| Direct CLI on Windows 11 | Tested | Python 3.13.14, git 2.51 | none | 2026-12-17 | same as above | full unittest suite |
+| Direct CLI on Windows 11 | Tested | Python 3.14.4, git 2.51 | none | 2026-12-23 | every command, static and dynamic verification (host execution accepted explicitly), standalone copy under a path with spaces and characters outside the console code page, output piped without PYTHONIOENCODING | full unittest suite |
+| Direct CLI on Windows 11 | Tested | Python 3.13.14, git 2.51 | none | 2026-12-23 | same as above | full unittest suite |
 | Direct CLI on Linux and macOS | Documented but untested | Python 3.10 to 3.14 | none | | | CI matrix defined in `.github/workflows/ci.yml`; it has not run yet because the repository has no remote |
 | Claude Code | Documented but untested | | | | | skill folder `.claude/skills/notary` or the plugin marketplace; invoke with `/notary` |
 | OpenAI Codex | Documented but untested | | | | | skill folder `.agents/skills/notary`; invoke with `$notary`; Codex 0.176 and later hides skill descriptions unless `omit_skill_descriptions = false` |

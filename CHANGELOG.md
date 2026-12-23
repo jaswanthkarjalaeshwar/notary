@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows Keep
 
 ## [0.1.0] - unreleased
 
+### Security
+
+* No git command reads working-tree content any more; working-tree comparisons and fingerprints are computed in Python from git objects, so repository filter drivers cannot run (they did with upper-case driver names or `core.attributesFile`). `--trust-repo-config` was removed.
+* Results from tests or test harness files that the change under review added or changed, or whose provenance is unknown, no longer verify claims; `--trusted-tests PATH` vouches for reviewed tests. A harness tamper scan, notary-requested structured results and repository modification detection decide whether a run is independent.
+* Environment variables no longer authorize execution; commands are limited to known test runners unless `--allow-any-command`; the preflight follows the modules tests import.
+* `gate` decides on a saved ledger only after `--manifest` and `--repo` confirm it.
+* Stronger redaction of secrets in excerpts.
+
+### Changed
+
+* Ready needs independent execution for behavioural claims; "tests pass" needs an independent full-suite run that reports every discovered test.
+* Weak assertions and mocks installed in `setUp`, class decorators or fixtures no longer verify claims.
+* Absence checks cover every listed file, including tracked files under build folders and files too large to index.
+* Reports are written as UTF-8 whatever the console code page. The Markdown ledger shows item text.
+
 ### Added
 
 * `extract`, `verify`, `scan-tests`, `scan-completion`, `gate`, `manifest`, `compare` and `capabilities` commands.

@@ -7,6 +7,8 @@ Findings are patterns with evidence, never accusations. A skipped test can be de
 | Kind | Severity | Meaning |
 |---|---|---|
 | no_assertions | medium | The test has no assert, assertion call or raises check. |
+| weak_assertion | medium | Every assertion accepts almost any result: `assertIsNotNone`, `isinstance`, `callable`, `x in (True, False)`, `len(x) >= 0`, `toBeDefined`, `.not.toBeNull()`, `typeof` checks. |
+| harness_tamper | high (medium for exit or runner-like text in non-test code) | Code or configuration that can make tests report success falsely: assignments to unittest or pytest machinery, outcome-changing pytest hooks, forced plugins (`addopts -p`), `pytest_plugins`, overrides of unittest internals or built-in assertions, exit calls in tests or at import time, text imitating runner output, startup hook files, jest result processors. Runs with this in scope verify nothing. |
 | trivial_assertion | medium (low if other assertions exist) | `assert True`, `x == x`, `assertEqual(1, 1)`, `expect(true).toBe(true)`. |
 | skipped_test | medium | Unconditional skip: decorator, `skipif(True)`, `xit`, `.skip`, a skip call or a bare `return` as the first statement. Conditional skips (platform checks) are not reported. |
 | focused_test | high | `.only`, `fit`, `fdescribe`: the rest of the suite stops running. |
@@ -14,12 +16,12 @@ Findings are patterns with evidence, never accusations. A skipped test can be de
 | early_return, disabled_assertion | high, medium | Assertions after a `return` or inside an always false condition never run. |
 | commented_assertion | medium or low | Assertions commented out inside the test. |
 | swallowed_assertion | high | An except or catch around assertions that never re-raises. |
-| mocks_unit_under_test | high | The test patches the function it is named after and calls it (heuristic, medium confidence). |
+| mocks_unit_under_test | high | The test calls a function that a patch replaced: patches from decorators, the test body, `setUp` and `setUpClass`, class decorators and pytest fixtures (including autouse and conftest fixtures) are collected (heuristic, medium confidence). |
 | hardcoded_success | high | The test asserts on values it builds itself and calls no code (no fixtures either). |
 | assertion_changed | medium (low when the new value appears in the criteria) | A diff changed only the expected literal of an assertion. Check that a requirement change justifies it. |
 | ci_hides_failures | high or medium | `continue-on-error`, `\|\| true`, `exit 0`, `--passWithNoTests`, ignored test paths, tox `ignore_outcome`. |
 
-A test with any medium or higher integrity finding never verifies a claim.
+A test with any medium or higher test integrity finding, or a tamper pattern in its file, never verifies a claim.
 
 ## false_completion
 
@@ -48,6 +50,8 @@ A test with any medium or higher integrity finding never verifies a claim.
 | artifact_stale | medium | Older than the last change to the relevant files, or references another commit. |
 | artifact_timestamp_anomaly | medium | Timestamps in the future or later than the file itself. |
 | diff_mismatch | high | A supplied diff adds lines that are not in the repository. The diff is not used. |
+| execution_results_untrusted | high | A runner exited 0 without writing the structured results file notary requested. |
+| repository_modified_during_execution | medium | Files under the repository changed while a verification command ran; the run verifies nothing. |
 
 ## traceability
 
@@ -55,8 +59,9 @@ A test with any medium or higher integrity finding never verifies a claim.
 |---|---|---|
 | contradictory_criteria | medium | Two criteria conflict; an unresolved question asks which applies. |
 | untraced_requirement | medium | No code could be linked to a criterion. |
+| uncovered_change | medium | A source file changed in the diff but no claim or criterion covers it. |
 | impacted_without_evidence | low | An impact report lists a file that no claim or criterion covers. |
 
 ## Security events (not findings)
 
-`untrusted_instruction_observed` (instruction-like text in inputs, ignored), `suspicious_test_behaviour`, `execution_blocked`, `command_refused`, `host_execution_accepted`, `repository_modified_during_execution`, `git_config_risky`, `git_filter_driver_refused`, `xml_doctype_rejected`, `diff_path_rejected`, `impact_path_rejected`, `ledger_inconsistent`, and skipped paths (`credential_or_env_file_skipped`, `symlink_or_reparse_point_not_followed`, `unsafe_path_rejected`).
+`untrusted_instruction_observed` (instruction-like text in inputs, ignored), `suspicious_test_behaviour`, `execution_blocked`, `execution_allowed` (names the basis and signals), `command_refused`, `repository_modified_during_execution`, `git_config_risky` (filter drivers are listed as not invoked: notary never runs git on working-tree content), `xml_doctype_rejected`, `diff_path_rejected`, `impact_path_rejected`, `ledger_inconsistent`, `ledger_unverified`, and skipped paths (`credential_or_env_file_skipped`, `symlink_or_reparse_point_not_followed`, `unsafe_path_rejected`).

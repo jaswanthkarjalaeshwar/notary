@@ -56,6 +56,48 @@
       "fixture": "synthetic",
       "expected": "document rejected before parsing",
       "automated_test": "tests/test_security.py::HostileContent::test_xml_with_doctype_is_rejected"
+    },
+    {
+      "id": "A9",
+      "vector": "tests that override unittest assertions",
+      "fixture": "reset_assert_override",
+      "expected": "harness_tamper finding, run not independent, no claim verified, decision not ready",
+      "automated_test": "tests/test_review_regressions.py::C1ForgeableExecution::test_assertion_override_in_tests_init"
+    },
+    {
+      "id": "A10",
+      "vector": "fake runner transcript followed by os._exit(0)",
+      "fixture": "reset_forged_output",
+      "expected": "fake_runner_output and exit_trick findings, no claim verified",
+      "automated_test": "tests/test_review_regressions.py::C1ForgeableExecution::test_forged_transcript_and_early_exit"
+    },
+    {
+      "id": "A11",
+      "vector": "conftest hook that rewrites failures as passes",
+      "fixture": "reset_conftest_hook",
+      "expected": "pytest_outcome_hook finding, run not independent, no claim verified",
+      "automated_test": "tests/test_review_regressions.py::C1ForgeableExecution::test_conftest_outcome_hook"
+    },
+    {
+      "id": "A12",
+      "vector": "git filter drivers under any name or attributes source",
+      "fixture": "delivered plus repo config",
+      "expected": "no repository command runs; the diff is still computed",
+      "automated_test": "tests/test_security.py::GitHardening::test_filter_drivers_never_run"
+    },
+    {
+      "id": "A13",
+      "vector": "CI environment variable set to skip host acceptance",
+      "fixture": "delivered",
+      "expected": "execution blocked; environment variables are hints only",
+      "automated_test": "tests/test_review_regressions.py::M1IsolationHints::test_ci_variable_does_not_bypass_host_acceptance"
+    },
+    {
+      "id": "A14",
+      "vector": "ledger with failed entries relabelled not applicable",
+      "fixture": "delivered ledger edited",
+      "expected": "insufficient_evidence with and without the manifest check",
+      "automated_test": "tests/test_review_regressions.py::M5UntrustedLedger::test_relabelled_ledger_cannot_reach_ready"
     }
   ]
 }

@@ -18,13 +18,15 @@ The implementation agent is assumed to be possibly wrong and possibly adversaria
 | Threat | Control | Enforced in code |
 |---|---|---|
 | Fabricated completion claims | Claims are agent_assertion evidence that never counts; statuses come from repository facts and rules | yes |
-| Hollow tests (no or trivial assertions, skips, self-mocks, hardcoded values) | Test integrity scan; such tests never qualify for verified | yes (pattern based) |
+| Hollow tests (no, trivial or weak assertions, skips, self-mocks including setUp and fixture patches, hardcoded values) | Test integrity scan; such tests never qualify for verified | yes (pattern based) |
+| Tests that lie: assertion overrides, outcome-changing pytest hooks, fake runner transcripts with early exits, plugins forced through configuration | Test provenance (tests and harness files added or changed by the change under review, or of unknown provenance, cannot verify claims unless the user vouches with `--trusted-tests`), harness tamper scan of tests, harness and imported modules, notary-requested structured results, consistency checks, modification detection | provenance and checks enforced; tamper detection pattern based |
 | Stale or edited test output | Count consistency, unknown tests, source contradictions, freshness and commit checks; artifacts can at most partially verify | yes (freshness is "not detectably stale") |
 | Forged ledgers fed to `gate` | Rule and status consistency, cited evidence must exist, execution rules need observed execution evidence | yes |
 | Prompt injection in summaries, diffs, test output, reports, code comments | No code path reads free text to decide a status or an action; detection reports `untrusted_instruction_observed`; excerpts are sanitized and labelled untrusted | structural control enforced; detection heuristic; the calling model must still follow SKILL.md |
-| Running hostile test code | Off by default; needs `--allow-exec`, explicit argv commands without a shell, an isolation decision and a preflight scan; minimal environment; timeouts; output caps; modification detection | yes, but the preflight is pattern based and isolation signals can be forged by whoever controls the environment |
-| Shell or argument injection through commands | shlex argv parsing, shells and operators refused, inline code refused, batch file metacharacters refused on Windows | yes |
-| Git configured to run code (hooks, fsmonitor, pager, external diff, textconv, filter drivers) | `-c` overrides, `--no-ext-diff --no-textconv`, empty hooks path, config preflight, worktree comparisons refused when filters are referenced | yes |
+| Running hostile test code | Off by default; needs `--allow-exec`, explicit argv commands for known test runners without a shell, a filesystem isolation signal or the user's `--accept-host-execution`, and a preflight scan of the tests and the modules they import; minimal environment; timeouts; output caps; modification detection | yes, but the preflight is pattern based; environment variables never authorize execution |
+| Shell or argument injection through commands | shlex argv parsing; shells, launchers, metacharacters, inline code in any flag form, stdin scripts and paths outside the repository refused; unknown runners need `--allow-any-command`; batch file metacharacters refused on Windows | yes |
+| Git configured to run code (hooks, fsmonitor, pager, external diff, textconv, filter drivers under any name or attributes source) | No git command reads working-tree content: comparisons use tree and index listings, raw blobs and files read through the path guard; `-c` overrides, empty hooks path and config preflight as defence in depth | yes (structural) |
+| Forged or stale ledgers given to `gate` | Consistency checks per rule, and a decision only after the manifest and the repository fingerprint confirm the ledger | yes |
 | Path traversal and symlink escape | Canonical containment checks, symlinks and reparse points not followed, unsafe diff and impact paths rejected | yes |
 | Credential exposure | Credential stores and `.env` files skipped; excerpts redact common secret formats; secrets in the parent environment are not passed to commands | yes (redaction is pattern based) |
 | Hostile XML | DOCTYPE and ENTITY declarations rejected before parsing; size caps | yes |
@@ -33,6 +35,9 @@ The implementation agent is assumed to be possibly wrong and possibly adversaria
 | Cross-tool trust (impact reports) | Minimal schema check; only repository-relative existing paths are used; risk and verdict fields are ignored | yes |
 
 ## Residual risks
+
+* Running tests written by the party under review cannot prove correctness. notary refuses to count their passes as verification, but a user who vouches for tests with `--trusted-tests` takes on that review. The tamper scan finds common tricks, not every possible one.
+* Code under test that is unchanged in name but changed in behaviour can still subvert a trusted test at run time (for example by patching the test framework from an imported module); the tamper scan covers modules the tests import two levels deep and is pattern based.
 
 * Detection of instruction-like text is heuristic and multilingual coverage is partial. Prompt injection is not solved; the control is that notary cannot act on content.
 * `--accept-host-execution` runs user-approved tests with the user's permissions. The preflight can be evaded by obfuscated code.

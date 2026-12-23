@@ -4,10 +4,10 @@ Every ledger entry carries `status`, `rule` and `status_reason`. Rules are appli
 
 ## Evidence hierarchy
 
-Each evidence item records its `kind` and `provenance` (observed by notary, agent_supplied, user_supplied). Strongest first, although the right kind depends on the claim:
+Each evidence item records its `kind` and `provenance`: observed (notary observed it and nothing the party under review controls produced it), agent_controlled (notary ran it, but tests or harness files written or changed by that party produced the outcome), agent_supplied, user_supplied. Strongest first, although the right kind depends on the claim:
 
 1. runtime_observation: behaviour observed in a running system (notary does not collect these today).
-2. independent_test_execution: a command notary ran in this run, with exit code and parsed results.
+2. independent_test_execution: a command notary ran in this run, with exit code and parsed results. Only runs with provenance observed can verify anything (see "Independent runs").
 3. reproduced_failure: a failure notary reproduced (planned; not collected today).
 4. static_implementation: files, symbols, bodies, wiring and diff ranges read by notary.
 5. existing_test_artifact: test output supplied by someone else (agent_supplied).
@@ -32,12 +32,21 @@ Each evidence item records its `kind` and `provenance` (observed by notary, agen
 | I1U | untested | Same, but the scan was incomplete (budget hit or unparsed files), so absence is not conclusive. |
 | I2 | failed | An explicitly named symbol has a placeholder body (`pass`, `...`, docstring only, `raise NotImplementedError`, `throw new Error("not implemented")`), or every located implementation is a placeholder. |
 | I3 | untested | No implementation could be located. |
-| I4 | failed | A related test executed in this run failed (not flaky, not an environment problem). |
+| I4 | failed | A related test executed in this run failed (not flaky, not an environment problem). Failures count from every run, independent or not. |
 | I5 | blocked | A related test could not run here: missing dependency, environment specific error, timeout or missing executable. |
-| I6 | verified | Implementation found, not a placeholder, not a constant-return stub, traced explicitly, and at least one related test with meaningful assertions and no integrity findings passed when notary executed it in this run. |
+| I6 | verified | Implementation found, not a placeholder, not a constant-return stub, traced explicitly, and at least one related test with meaningful assertions and no medium or higher integrity finding passed in an independent run that notary executed. |
 | I7 | partially_verified | Implementation found statically, but I6 is not fully met. The uncertainty list says which condition is missing. |
 
 Explicit trace (needed for I6): the item names the file or symbol, or a criterion is linked to a claim by its id (for example "(AC-2)"), or a related test mentions the criterion id in its name, docstring or comments, or the related test's own name shares at least three content terms with the criterion. Links found only by name similarity are heuristic and cap the status at partially_verified.
+
+## Independent runs
+
+A run's results can verify claims only when all of these hold. Otherwise its passes count as `passed_untrusted` and cap claims at partially_verified; its failures still count.
+
+* No test file in the run's scope and no harness file (`conftest.py`, test `__init__.py`, pytest, tox, setup.cfg and pyproject configuration, `sitecustomize.py`, `.pth` files, `package.json`, jest or vitest configuration) is agent-controlled. A file is agent-controlled when it was added or changed relative to the `--base` revision (compared from git objects by notary) or when no base was observed, unless the user vouched for it with `--trusted-tests PATH`.
+* No tamper pattern is in scope: assignments to unittest or pytest machinery, outcome-changing pytest hooks or forced plugins, overrides of unittest internals or built-in assertions, exit calls in tests or at import time, text that imitates runner output, startup hook files. These are high findings.
+* The repository did not change while the run executed.
+* The results are consistent (counts, duplicate cases, structured file and console agree), and a runner that was asked for a structured results file wrote one.
 
 Related test: a test that references the symbol and imports its module (directly, through one intermediate module, or the name is unique in the repository). A test that only imports the claimed file is weakly related and never verifies a claim. A passing test proves only what it asserts.
 
@@ -45,7 +54,7 @@ Related test: a test that references the symbol and imports its module (directly
 
 | Rule | Status | When |
 |---|---|---|
-| T1 | verified | Commands executed in this run passed, no failures, no skips, not flaky, and at least as many tests ran as notary discovered statically. |
+| T1 | verified | An independent run of the full suite (no paths, node ids or filters) reported a pass for every test notary discovered statically, with no failures, skips or flaky tests. Duplicate commands run once. |
 | T2 | failed | Tests failed when executed here, or a usable supplied artifact itself reports failures. |
 | T3 | partially_verified | Passed with caveats (subset, skips, flaky), exit status only, or only a fresh and consistent supplied artifact reports a pass. |
 | T4 | untested | Nothing executed here and supplied artifacts are missing, stale, inconsistent or unrecognized. |
@@ -66,8 +75,8 @@ A supplied artifact is usable only when its counts agree with its listed cases, 
 | D3 | partially_verified | Documented: exists, but unchanged, no diff, or does not mention the subject. |
 | D4 | untested | Documented: no documentation file could be linked. |
 | R1 | failed | Removed: the named file or symbol still exists. |
-| R2 | verified | Removed: absent from a complete scan. |
-| R3 | untested | Removed: nothing specific to check, or the scan was incomplete. |
+| R2 | verified | Removed: absent from every listed file (tracked files in any folder, and files too large to index searched as text). |
+| R3 | untested | Removed: nothing specific to check, or some file could not be checked. |
 | P1 | blocked (external_evidence_required) | Deployed: deployment cannot be observed locally. Deployment config files are recorded but are not a deployment. |
 | N1 | failed | Integrated: the named integration code is missing or a placeholder. |
 | N2 | blocked (live_third_party_unverifiable) | Integrated: local code exists, live third party behaviour cannot be observed. |
