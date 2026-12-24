@@ -315,12 +315,50 @@ class RepoIndex:
             if name in ("__main__.py", "manage.py", "wsgi.py", "asgi.py", "main.py", "app.py", "cli.py", "conftest.py"):
                 self.entry_files.add(rel)
 
+    def _resolve_near(self, rel, module, name=None):
+        """pytest's default import mode puts the test file's folder on sys.path: try sibling and parent folders."""
+        if not module:
+            return None
+        parts = module.split(".")
+        folder = rel.rsplit("/", 1)[0] if "/" in rel else ""
+        while True:
+            base = (folder + "/" if folder else "") + "/".join(parts)
+            for candidate in ((base + "/" + name + ".py") if name else None, base + ".py", base + "/__init__.py"):
+                if candidate and candidate in self.file_set:
+                    return candidate
+            if not folder:
+                return None
+            folder = folder.rsplit("/", 1)[0] if "/" in folder else ""
+
+    def unresolved_local_imports(self, rel):
+        """Imports that look local (a repository module has that name) but cannot be resolved to a file."""
+        analysis = self.py.get(rel)
+        if analysis is None:
+            return []
+        stems = getattr(self, "_module_stems", None)
+        if stems is None:
+            stems = set()
+            for f in self.files:
+                if f.endswith(".py"):
+                    stems.add(f.rsplit("/", 1)[-1][:-3])
+                    if f.endswith("/__init__.py"):
+                        stems.add(f.rsplit("/", 2)[-2])
+            self._module_stems = stems
+        out = []
+        for imp in analysis.imports:
+            module = imp["module"]
+            if not module or self.resolve_py(module, imp["name"]) or self._resolve_near(rel, module, imp["name"]):
+                continue
+            if module.split(".")[0] in stems:
+                out.append(module)
+        return sorted(set(out))
+
     def _link(self):
         for rel, analysis in self.py.items():
             targets = set()
             for imp in analysis.imports:
                 module = imp["module"]
-                target = self.resolve_py(module, imp["name"]) if module else None
+                target = (self.resolve_py(module, imp["name"]) or self._resolve_near(rel, module, imp["name"])) if module else None
                 if target and target != rel:
                     targets.add(target)
             self.imports_of[rel] = targets

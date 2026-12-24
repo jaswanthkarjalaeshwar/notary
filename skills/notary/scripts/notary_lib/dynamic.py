@@ -461,13 +461,32 @@ def _consistency(results, stdout_results, matches):
     return issues
 
 
+def _is_support(index, rel):
+    """Test code the tests can reach: files in test folders, conftest files and modules with assertion helpers."""
+    analysis = index.py.get(rel) or index.js.get(rel)
+    if analysis is None:
+        return False
+    return analysis.is_test or rel.endswith("conftest.py") or bool(getattr(analysis, "assertion_functions", None))
+
+
 def run_trust(index, provenance, files, tamper_items, modified, issues, structured_missing):
     harness = [f for f in index.files if prov.is_harness(f)]
-    relevant = sorted(set(files) | set(harness))
+    closure = import_closure(index, files, depth=1000)
+    support = sorted(f for f in closure if _is_support(index, f))
+    relevant = sorted(set(files) | set(harness) | set(support))
     agent = [f for f in relevant if provenance.agent_controlled(f)]
+    unknown = []
+    for rel in sorted(set(files) | set(support)):
+        analysis = index.py.get(rel)
+        if analysis is None:
+            continue
+        for item in getattr(analysis, "reach_unknown", []):
+            unknown.append("%s line %d %s" % (rel, item["line"], item["detail"]))
+        for module in index.unresolved_local_imports(rel):
+            unknown.append("%s imports %s, which could not be resolved to a repository file" % (rel, module))
     startup = [f for f, items in tamper_items.items() if prov.STARTUP_HOOKS.search(f)
                or any(i["kind"] == "module_shadowing" for i in items)]
-    scope = set(files) | set(harness) | import_closure(index, files, depth=1000) | set(startup)
+    scope = set(files) | set(harness) | closure | set(startup)
     tamper = [{"path": f, "kind": item["kind"], "line": item["line"]} for f in sorted(scope)
               for item in tamper_items.get(f, [])]
     # A high tamper finding anywhere means the repository contains code built to fake results; no run in
@@ -488,8 +507,11 @@ def run_trust(index, provenance, files, tamper_items, modified, issues, structur
         reasons.append("inconsistent_results")
     if structured_missing:
         reasons.append("structured_results_missing")
+    if unknown:
+        reasons.append("reachability_unknown")
     return {"independent": not reasons, "reasons": reasons,
             "agent_controlled_files": [{"path": f, "status": provenance.status(f)} for f in agent][:20],
+            "support_files": support[:50], "reachability_unknown": unknown[:10],
             "tamper": tamper[:20], "consistency_issues": issues[:10]}
 
 
@@ -507,6 +529,9 @@ def describe_untrusted(trust):
         parts.append("the reported results are inconsistent")
     if "structured_results_missing" in trust["reasons"]:
         parts.append("the runner exited successfully without writing the results file notary requested")
+    if "reachability_unknown" in trust["reasons"]:
+        parts.append("notary could not determine every file the tests can reach (%s)" % "; ".join(
+            trust.get("reachability_unknown", [])[:2]))
     return "; ".join(parts)
 
 

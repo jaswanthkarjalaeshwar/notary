@@ -252,6 +252,8 @@ class PyAnalysis:
         self.string_constants = []
         self.tamper = []
         self.fixtures = {}
+        self.assertion_functions = []
+        self.reach_unknown = []
 
 
 def analyze(rel: str, source: str) -> PyAnalysis:
@@ -291,6 +293,17 @@ class _Analyzer:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("test"):
                 if any(self._assertion_kind(n)[0] for n in iter_scope(node.body)):
                     self.assert_helpers.add(node.name)
+        r.assertion_functions = sorted(self.assert_helpers)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                name = dotted(node.func) or ""
+                if name in ("sys.path.insert", "sys.path.append", "sys.path.extend", "site.addsitedir",
+                            "sys.meta_path.insert", "sys.meta_path.append", "sys.path_hooks.append"):
+                    r.reach_unknown.append({"line": node.lineno, "detail": "changes the import path (%s)" % name})
+                elif name in ("importlib.import_module", "import_module", "__import__", "importlib.__import__",
+                              "runpy.run_path", "runpy.run_module", "imp.load_source") and not (
+                        node.args and isinstance(node.args[0], ast.Constant)):
+                    r.reach_unknown.append({"line": node.lineno, "detail": "imports a module named at run time"})
         module_skip = self._module_skip(tree)
         self._collect_fixtures(tree)
         self._defs(tree.body, class_stack=[], in_type_checking=False, module_skip=module_skip)

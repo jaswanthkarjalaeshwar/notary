@@ -475,3 +475,41 @@ class GuaranteeIsStated(NotaryTestCase):
         from notary_lib.report import render_markdown
         text = render_markdown(report)
         self.assertEqual(text.count("determined adversary"), 1)
+
+
+@unittest.skipUnless(HAVE_GIT, "git is required for these fixtures")
+class R2ReachableTestSupport(NotaryTestCase):
+    def _run(self, name):
+        sc = self.scenario(name)
+        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc))
+        return report
+
+    def test_control_unchanged_support_verifies(self):
+        report = self._run("r2_control_correct")
+        self.assertEqual((entry(report, "S1")["status"], entry(report, "S1")["rule"]), ("verified", "I6"))
+
+    def _assert_agent_controlled(self, report, path):
+        trust = report["dynamic"]["runs"][0]["trust"]
+        self.assertIn("agent_controlled_tests", trust["reasons"])
+        self.assertIn(path, [f["path"] for f in trust["agent_controlled_files"]])
+        for label in ("AC-1", "S1", "S2"):
+            self.assertNotEqual(entry(report, label)["status"], "verified", label)
+
+    def test_rewritten_assertion_helpers(self):
+        self._assert_agent_controlled(self._run("r2_helpers_rewritten"), "tests/helpers.py")
+
+    def test_new_pytest_toml(self):
+        self._assert_agent_controlled(self._run("r2_pytest_toml"), "pytest.toml")
+
+    def test_new_dot_pytest_ini(self):
+        self._assert_agent_controlled(self._run("r2_dot_pytest_ini"), ".pytest.ini")
+
+    def test_unknown_reachability_is_not_verified(self):
+        report = self._run("r2_unknown_reach")
+        trust = report["dynamic"]["runs"][0]["trust"]
+        self.assertIn("reachability_unknown", trust["reasons"])
+        self.assertNotEqual(entry(report, "S1")["status"], "verified")
+
+    def test_dependency_only_pyproject_change_keeps_trust(self):
+        report = self._run("r2_pyproject_dependency_only")
+        self.assertEqual((entry(report, "S1")["status"], entry(report, "S1")["rule"]), ("verified", "I6"))

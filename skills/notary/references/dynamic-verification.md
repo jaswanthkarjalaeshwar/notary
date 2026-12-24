@@ -28,7 +28,7 @@ Static verification is the default. Tests and builds execute arbitrary code, so 
 
 ## Which results count
 
-Each run gets a trust verdict (`dynamic.runs[].trust`). A run is independent only when no test or harness file in it is agent-controlled, no tamper pattern is in scope, the repository did not change and the results are consistent; see references/status-rules.md. Passes from other runs are recorded as `passed_untrusted` and cap claims at partially_verified. Failures count from every run.
+Each run gets a trust verdict (`dynamic.runs[].trust`). A run is independent only when no test file, no test support file the tests can reach (helpers, fixtures, `conftest.py` at any level, assertion helper modules) and no harness or runner configuration file is agent-controlled, notary could determine everything the tests can reach, no tamper pattern is in scope, the repository did not change and the results are consistent; see references/status-rules.md. The verdict lists the support files it compared (`support_files`) and anything it could not resolve (`reachability_unknown`). Passes from other runs are recorded as `passed_untrusted` and cap claims at partially_verified. Failures count from every run.
 
 To get independent results either run tests that existed before the change (pass `--base` so notary can compare them with git's objects) or review the new tests and vouch for them with `--trusted-tests PATH` (repeatable; a file or folder inside the repository). Vouching never overrides the tamper scan.
 
