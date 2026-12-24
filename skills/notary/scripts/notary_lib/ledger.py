@@ -271,8 +271,14 @@ class LedgerBuilder:
         if include_links and entry["source"] == "criteria":
             for claim in entry.get("linked_claims", []):
                 link = next((l for l in claim.get("criterion_links", []) if l["criterion"] == entry["label"]), None)
-                c_impl, _, c_tests = self.locate(claim, include_links=False)
+                c_impl, c_missing, c_tests = self.locate(claim, include_links=False)
+                # The agent's words may point at code but are never evidence: a claim whose own references do not
+                # exist lends nothing, and a merely similar sentence lends only a definition that was really found.
+                if c_missing:
+                    continue
                 for item in c_impl:
+                    if item["symbol"] is None and not (link and link["method"] == "explicit_id"):
+                        continue
                     copy = dict(item)
                     copy["via"] = "linked_claim_%s" % (link["method"] if link else "lexical_overlap")
                     copy["explicit"] = bool(link and link["method"] == "explicit_id" and item["explicit"])

@@ -52,8 +52,8 @@ Three tests expected ready for the `delivered` fixture. That fixture vouches for
 
 ## Executed tests
 
-* `python -W error::ResourceWarning -m unittest discover -s tests -t .` on Python 3.14.4 (Windows 11, 2026-12-23): 147 tests, 146 passed, 1 skipped, 0 failed.
-* `py -3.13 -W error::ResourceWarning -m unittest discover -s tests -t .` on Python 3.13.14: 147 tests, 146 passed, 1 skipped, 0 failed.
+* `python -W error::ResourceWarning -m unittest discover -s tests -t .` on Python 3.14.4 (Windows 11, 2026-12-23): 151 tests, 150 passed, 1 skipped, 0 failed.
+* `py -3.13 -W error::ResourceWarning -m unittest discover -s tests -t .` on Python 3.13.14: 151 tests, 150 passed, 1 skipped, 0 failed.
 * `python evals/mutation/run_mutation.py`: 5 of 5 mutations detected.
 * Tools: validate_skill valid, security_lint 0 problems, check_stdlib_only ok, scan_secrets clean, package_skill identical hashes on two builds, README style check clean.
 

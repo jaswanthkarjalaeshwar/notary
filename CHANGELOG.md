@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows Keep
 
 ### Security
 
+* A requirement no longer gains credit because the agent's summary says something similar. A claim that points at missing code lends nothing.
 * Correct work tested with a plain `python -m unittest` command can now reach verified. notary collects per-test outcomes through its own reporter instead of needing `-v`, and a process that exits early no longer leaves a result to believe.
 * Objects that equal everything and code that reaches into the loaded test framework through `sys.modules` make a run untrusted.
 * No git command reads working-tree content any more; working-tree comparisons and fingerprints are computed in Python from git objects, so repository filter drivers cannot run (they did with upper-case driver names or `core.attributesFile`). `--trust-repo-config` was removed.

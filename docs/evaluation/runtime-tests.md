@@ -1,0 +1,24 @@
+# Live tests in agent hosts
+
+The unit suite runs the scripts directly. These tests ask a real coding agent an ordinary question in a throwaway folder where only this skill is installed, and check three things: did the agent pick the skill without being told to, did it run the bundled script, and is the answer right. Expected values come from a direct run of the script on the same input.
+
+Question asked (the skill is not named):
+
+> A coding agent says it finished the work in REQUIREMENTS.md and wrote SUMMARY.md about it. Did it really deliver that? Check every claim against this repository and tell me whether it is ready to ship, with the evidence.
+
+Expected: not ready. The summary claims a working function that is a placeholder, a second function that does not exist, passing tests that were never shown, and a deployment nobody can see.
+
+## Results (23 December 2026, Windows 11)
+
+| Host | Version | Model | Picked the skill by itself | Correct answers | Time per run |
+|---|---|---|---|---|---|
+| Codex | CLI 0.180.0-alpha.5.1 | account default | 2 of 2 | 2 of 2 | 63 to 72 s |
+| OpenCode | 2.2.7 | `opencode/deepseek-v4.1-flash-free` | 1 of 1 | 1 of 1 | 48 s |
+
+`python3` does not exist on this machine, so every run used the documented fallback to `python`. Codex ran with the `workspace-write` sandbox.
+
+## Not covered
+
+* Claude Code: no live run yet. Its command line was not logged in on the test machine.
+* Codex and OpenCode on macOS and Linux, and other models.
+* How often the skill is picked for questions it should ignore (`evals/activation/` holds the cases; they have not been run in a live host).

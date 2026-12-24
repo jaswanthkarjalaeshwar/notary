@@ -27,6 +27,27 @@ I also believe a tool like this must be safe to point at code you do not trust. 
 * Claims of deployments and live integrations that cannot be seen from the repository.
 * Requirements that contradict each other or that nobody can measure.
 
+## What you get
+
+A ledger with one line per claim. This excerpt comes from a real run on a small sample project where the summary was wrong on purpose:
+
+```text
+Decision: NOT READY (advisory, policy notary-default 1.0.0)
+Ledger: partially verified 1, FAILED 3, blocked 1, untested 2
+
+| Item | Text (untrusted)                                | Status             | Why                                      |
+|------|-------------------------------------------------|--------------------|------------------------------------------|
+| AC-1 | apply_discount returns the amount reduced ...   | FAILED             | placeholder implementation               |
+| AC-2 | total still returns the sum of the prices       | partially verified | no test was executed in this run         |
+| AC-3 | An unknown code raises ValueError               | untested           | no code could be linked to this item     |
+| S1   | Implemented apply_discount with SAVE10 support  | FAILED             | placeholder implementation               |
+| S2   | Added validate_code that raises ValueError      | FAILED             | Claimed symbol validate_code not found   |
+| S3   | All tests pass                                  | untested           | no test was executed in this run         |
+| S4   | Deployed to staging                             | blocked            | a deployment record or log is needed     |
+```
+
+The agent said it was done. The ledger shows what is really there. The full report adds the exact file and line behind each verdict and a JSON version for other tools. Text in the table is shortened here.
+
 ## Why not just ask your coding agent
 
 Your agent can read code too. But it grades its own work and its answer changes from run to run. notary gives the same answer every time for the same inputs. Each status names the rule that produced it. Each finding links to the exact file and line. The ledger comes from the scripts and not from the model. So a small local model that runs notary gets the same ledger as a frontier model. The model only adds the explanation.
@@ -183,7 +204,7 @@ Report security issues privately through GitHub private vulnerability reporting.
 
 ## Compatibility
 
-Direct command line use is tested on Windows 11 with Python 3.13 and 3.14. That includes folder names and text outside the console code page. Claude Code and Codex and OpenCode follow the documented skill format but have not been tested end to end yet. Details are in `COMPATIBILITY.md`.
+Tested on Windows 11 with Python 3.13 and 3.14 through the full test suite. Live runs in Codex CLI 0.180 and OpenCode 2.2.7 passed on 23 December 2026. The agent picked the skill on its own every time and gave the right verdict. Claude Code has not been tested live yet. Folder names and text outside the console code page work too. Details are in `docs/evaluation/runtime-tests.md`. See `COMPATIBILITY.md` for the full table.
 
 ## Development
 

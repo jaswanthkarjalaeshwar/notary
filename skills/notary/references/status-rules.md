@@ -38,6 +38,8 @@ Each evidence item records its `kind` and `provenance`: observed (notary observe
 | I6 | verified | Implementation found, not a placeholder, not a constant-return stub, traced explicitly, and at least one related test with meaningful assertions and no medium or higher integrity finding passed in an independent run that notary executed. |
 | I7 | partially_verified | Implementation found statically, but I6 is not fully met. The uncertainty list says which condition is missing. |
 
+A requirement can inherit code from a similar claim in the agent's summary only when that claim's own references exist, and a merely similar sentence passes on only a definition that was really found, never just a file name. The agent's words are not evidence.
+
 Explicit trace (needed for I6): the item names the file or symbol, or a criterion is linked to a claim by its id (for example "(AC-2)"), or a related test mentions the criterion id in its name, docstring or comments, or the related test's own name shares at least three content terms with the criterion. Links found only by name similarity are heuristic and cap the status at partially_verified.
 
 ## Independent runs
