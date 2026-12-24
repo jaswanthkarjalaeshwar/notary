@@ -175,7 +175,7 @@ Report security issues privately through GitHub private vulnerability reporting.
 
 * Static analysis covers Python and JavaScript and TypeScript only.
 * Mapping a requirement to code can be a guess based on names. The ledger says when it is.
-* A passing test proves only what it asserts.
+* A passing test proves only what it asserts. Code that memorizes the tested answers still passes. Read the change too.
 * Running tests written by the party under review cannot prove correctness. notary finds known tricks but no list of patterns can rule out deliberate tampering by code that runs inside the test process.
 * notary cannot see deployments or third party systems.
 * Hashes show that inputs did not change. They do not show that the inputs were true.

@@ -45,15 +45,15 @@ Three tests expected ready for the `delivered` fixture. That fixture vouches for
 
 ## Deferred, with reasons
 
-* unittest has no option for structured results, so notary parses its console output. A forged transcript is still caught by the tamper scan and the provenance rule, but a run cannot be cross-checked against a file notary controls. A notary-owned unittest runner would close this; not done because it changes how users' commands run.
+* `python -m unittest` commands run through `notary_lib/unittest_report.py`, which writes per-test outcomes to a file only after the run has finished. Commands with interpreter isolation flags (`-I`, `-P`, `-E`) keep plain console output with `-v`.
 * The pytest variant of the conftest hook was tested through a unittest run (the hook is detected statically and makes runs untrusted). pytest is available for Python 3.14 on this machine but not for 3.13; a manual run of `python -m pytest -v` through notary on 3.14 used the injected JUnit file (`results_source` structured:junit), but no automated test depends on pytest.
 * The tamper scan and the preflight are pattern based. Detection of every way to subvert a test framework is not possible; the docs say so.
 * The symlink escape test is skipped on this Windows account (symlink creation needs extra rights); it runs on Linux and macOS.
 
 ## Executed tests
 
-* `python -W error::ResourceWarning -m unittest discover -s tests -t .` on Python 3.14.4 (Windows 11, 2026-12-23): 142 tests, 141 passed, 1 skipped, 0 failed.
-* `py -3.13 -W error::ResourceWarning -m unittest discover -s tests -t .` on Python 3.13.14: 142 tests, 141 passed, 1 skipped, 0 failed.
+* `python -W error::ResourceWarning -m unittest discover -s tests -t .` on Python 3.14.4 (Windows 11, 2026-12-23): 147 tests, 146 passed, 1 skipped, 0 failed.
+* `py -3.13 -W error::ResourceWarning -m unittest discover -s tests -t .` on Python 3.13.14: 147 tests, 146 passed, 1 skipped, 0 failed.
 * `python evals/mutation/run_mutation.py`: 5 of 5 mutations detected.
 * Tools: validate_skill valid, security_lint 0 problems, check_stdlib_only ok, scan_secrets clean, package_skill identical hashes on two builds, README style check clean.
 

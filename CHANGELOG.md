@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows Keep
 
 ### Security
 
+* Correct work tested with a plain `python -m unittest` command can now reach verified. notary collects per-test outcomes through its own reporter instead of needing `-v`, and a process that exits early no longer leaves a result to believe.
+* Objects that equal everything and code that reaches into the loaded test framework through `sys.modules` make a run untrusted.
 * No git command reads working-tree content any more; working-tree comparisons and fingerprints are computed in Python from git objects, so repository filter drivers cannot run (they did with upper-case driver names or `core.attributesFile`). `--trust-repo-config` was removed.
 * Results from tests or test harness files that the change under review added or changed, or whose provenance is unknown, no longer verify claims; `--trusted-tests PATH` vouches for reviewed tests. A harness tamper scan, notary-requested structured results and repository modification detection decide whether a run is independent.
 * Every file the tests can reach is compared with the base: helper and fixture modules, `conftest.py` at any level, `pytest.toml`, `.pytest.ini` and the test runner sections of `pyproject.toml`, `setup.cfg`, `tox.ini` and `package.json`. A run whose reach notary cannot determine verifies nothing.

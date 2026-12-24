@@ -72,6 +72,7 @@ _FRAMEWORK_BASE = re.compile(
     r"(?:TestCase|TestResult|TextTestResult|TextTestRunner|TestProgram|TestSuite|TestLoader|FunctionTestCase)$"
     r"|^(?:unittest|unittest\.case|unittest\.result|unittest\.runner|unittest\.main|builtins|__builtins__|_pytest(?:\..+)?|"
     r"pytest|doctest)$")
+_FRAMEWORK_MODULE = re.compile(r"^(?:unittest|pytest|_pytest)(?:\.|$)")
 _PATCH_STRING_TARGET = re.compile(r"^(?:unittest|_pytest|pytest|builtins|doctest)\.")
 PYTEST_OUTCOME_HOOKS = {
     "pytest_runtest_makereport", "pytest_report_teststatus", "pytest_runtest_logreport", "pytest_runtest_protocol",
@@ -916,9 +917,29 @@ class _Analyzer:
             name = target + ("." + rest if rest else "")
         return name
 
+    def _always_equal(self, tree):
+        """An object that equals everything lets an honest assertion pass on a wrong value."""
+        want = {"__eq__": True, "__ne__": False}
+        for cls in ast.walk(tree):
+            if not isinstance(cls, ast.ClassDef):
+                continue
+            for item in cls.body:
+                value, name = None, ""
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in want:
+                    body = [n for n in item.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))]
+                    if len(body) == 1 and isinstance(body[0], ast.Return):
+                        value, name = body[0].value, item.name
+                elif isinstance(item, ast.Assign) and isinstance(item.value, ast.Lambda) and len(item.targets) == 1 \
+                        and isinstance(item.targets[0], ast.Name) and item.targets[0].id in want:
+                    value, name = item.value.body, item.targets[0].id
+                if isinstance(value, ast.Constant) and value.value is want.get(name):
+                    self.r.tamper.append({"kind": "always_equal_object", "line": item.lineno,
+                                          "detail": "%s.%s always reports a match" % (cls.name[:80], name)})
+
     def _tamper_scan(self, tree):
         """Code that can make tests report success without testing anything."""
         r = self.r
+        self._always_equal(tree)
         aliases = self._aliases(tree)
 
         def canon(node):
@@ -958,6 +979,9 @@ class _Analyzer:
                         add("test_framework_monkeypatch", node.lineno, "patches %s" % first.value)
                     elif name.endswith("object") and _FRAMEWORK_BASE.match(canon(first) or "-"):
                         add("test_framework_monkeypatch", node.lineno, "patches an attribute of %s" % canon(first))
+                if name in ("sys.modules.get", "sys.modules.pop", "sys.modules.setdefault") and node.args \
+                        and isinstance(node.args[0], ast.Constant) and _FRAMEWORK_MODULE.match(str(node.args[0].value)):
+                    add("test_framework_monkeypatch", node.lineno, "reaches into the loaded test framework")
                 if name == "atexit.register" and r.is_test:
                     add("exit_trick", node.lineno, "registers an exit handler in test code")
                 if name.endswith("pluginmanager.register"):

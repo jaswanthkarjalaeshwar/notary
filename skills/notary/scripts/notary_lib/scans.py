@@ -171,6 +171,7 @@ _TAMPER_TITLES = {
     "pytest_plugin_load": "forces pytest plugins to load",
     "testcase_override": "overrides unittest internals or built-in assertions",
     "exit_trick": "exits the process or registers exit handlers from test code",
+    "always_equal_object": "defines an object that equals everything, so an assertion can pass on a wrong value",
     "fake_runner_output": "contains text that imitates test runner output",
     "forced_plugin": "forces a pytest plugin through addopts",
     "custom_results_processor": "post-processes test results with repository code",

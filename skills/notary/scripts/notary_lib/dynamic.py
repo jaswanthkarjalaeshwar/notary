@@ -443,6 +443,9 @@ def snapshot(root):
     return digest.hexdigest()
 
 
+UNITTEST_REPORT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unittest_report.py")
+
+
 def _inject_results(argv, runner, results_dir, tag):
     """Ask the runner to write structured results into notary's own directory."""
     if runner == "pytest":
@@ -455,6 +458,15 @@ def _inject_results(argv, runner, results_dir, tag):
         path = os.path.join(results_dir, "vitest-%s.json" % tag)
         extra = ["run"] if "run" not in argv else []
         return argv + extra + ["--reporter=json", "--outputFile=" + path], "jest", path
+    if runner == "unittest":
+        at = next((i for i in range(1, len(argv) - 1) if argv[i] == "-m" and argv[i + 1] == "unittest"), None)
+        # Interpreter options that change how the start folder is importable keep the plain command.
+        if at is not None and not any(re.match(r"-[A-Za-z]*[IPE]", a) for a in argv[1:at]):
+            path = os.path.join(results_dir, "unittest-%s.xml" % tag)
+            return argv[:at] + [UNITTEST_REPORT, path] + argv[at + 2:], "junit", path
+        return argv + ([] if "-v" in argv or "--verbose" in argv else ["-v"]), None, None
+    if runner == "go" and "-v" not in argv:
+        return argv[:2] + ["-v"] + argv[2:], None, None
     return list(argv), None, None
 
 
