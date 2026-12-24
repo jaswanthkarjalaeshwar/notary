@@ -304,6 +304,13 @@ class _Analyzer:
                               "runpy.run_path", "runpy.run_module", "imp.load_source") and not (
                         node.args and isinstance(node.args[0], ast.Constant)):
                     r.reach_unknown.append({"line": node.lineno, "detail": "imports a module named at run time"})
+        self._alias_map = self._aliases(tree)
+        self._env_tainted = set()
+        for _ in range(3):
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and self._env_derived(node.value):
+                    for target in (node.targets if isinstance(node, ast.Assign) else [node.target]):
+                        self._env_tainted.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
         module_skip = self._module_skip(tree)
         self._collect_fixtures(tree)
         self._defs(tree.body, class_stack=[], in_type_checking=False, module_skip=module_skip)
@@ -1081,10 +1088,29 @@ class _Analyzer:
                 self.r.raw_findings.append({"kind": "mock_data", "line": node.lineno,
                                             "detail": "literal data bound to '%s' in non-test code" % target.id[:80]})
 
+    _ENV_SOURCES = {"os.environ", "os.environ.get", "os.getenv", "os.environb", "os.getenvb", "os.path.expanduser",
+                    "os.path.expandvars", "pathlib.Path.home", "Path.home"}
+
+    def _env_derived(self, node):
+        """True when an expression reads the environment or the home folder (directly, through an import alias or a
+        variable assigned from such an expression). Fresh temporary folders from tempfile are not counted."""
+        if isinstance(node, ast.Call) and self._canonical(dotted(node.func) or "", getattr(self, "_alias_map", {})
+                                                          ).startswith("tempfile."):
+            return False
+        for sub in ast.walk(node):
+            if isinstance(sub, (ast.Name, ast.Attribute)):
+                canonical = self._canonical(dotted(sub) or "", getattr(self, "_alias_map", {}))
+                if canonical in self._ENV_SOURCES:
+                    return True
+                if isinstance(sub, ast.Name) and sub.id in getattr(self, "_env_tainted", ()):
+                    return True
+        return False
+
     def _suspicious_call(self, node, name):
         """Execution preflight signals. Test files block on more patterns; repository modules that tests import
         block on the high-signal ones (shell pipes, network tools, credential paths, deletion outside the repo)."""
         test = self.r.is_test
+        name = self._canonical(name, getattr(self, "_alias_map", {})) if name else name
         leaf = name.split(".")[-1]
         if name in ("os.system", "os.popen", "os.popen2", "os.popen3", "commands.getoutput") or name in (
                 "subprocess.getoutput", "subprocess.getstatusoutput"):
@@ -1132,12 +1158,13 @@ class _Analyzer:
                     self._suspect("credential_env_access", node.lineno, "reads environment variable %s" % key.value,
                                   blocking=False)
         if name in _DELETE_CALLS or leaf in ("rmtree", "unlink", "rmdir", "removedirs"):
-            arg_node = node.args[0] if node.args else (node.func.value if isinstance(node.func, ast.Attribute) else None)
+            arg_node = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg in ("path", "src", "name")),
+                node.func.value if isinstance(node.func, ast.Attribute) else None)
             target = fold_str(arg_node) if arg_node is not None else None
-            risky_parts = arg_node is not None and any(
-                (isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value.strip() in ("/", "~", "\\", "C:\\"))
-                or (dotted(sub) or "") in ("os.environ", "os.environ.get", "os.getenv", "Path.home", "os.path.expanduser")
-                for sub in ast.walk(arg_node))
+            risky_parts = arg_node is not None and (self._env_derived(arg_node) or any(
+                isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value.strip() in ("/", "~", "\\", "C:\\")
+                for sub in ast.walk(arg_node)))
             if (target is not None and (target.startswith(("/", "~", "\\")) or re.match(r"^[A-Za-z]:[/\\]", target)
                                         or ".." in target.replace("\\", "/").split("/"))) or risky_parts:
                 self._suspect("deletion_outside_repository", node.lineno, "deletes %s" % (target or "a path built from "

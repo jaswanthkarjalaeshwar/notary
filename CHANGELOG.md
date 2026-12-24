@@ -11,6 +11,7 @@ All notable changes to this project are documented here. The format follows Keep
 * Every file the tests can reach is compared with the base: helper and fixture modules, `conftest.py` at any level, `pytest.toml`, `.pytest.ini` and the test runner sections of `pyproject.toml`, `setup.cfg`, `tox.ini` and `package.json`. A run whose reach notary cannot determine verifies nothing.
 * An empty diff verifies nothing (rule G5) and gives insufficient_evidence. The report states the base commit as chosen by the caller, and the tamper and weakness scans cover tests unchanged since the base.
 * `--trusted-tests` and `--accept-host-execution` are shown as caller claims in the gate reasons, the Markdown decision block and the JSON invocation, with the files covered and which changed since the base. Verified items that rely on vouched changed tests keep the gate at ready_with_exceptions or below.
+* pytest plugins loaded through `-p` or `-o addopts` are refused, runner configuration files named with `-c`, `--config-file` or `--config` count as harness files, the preflight follows the whole import closure, deletions of environment-derived paths are caught through aliases, keywords and variables, and Basic authorization values are redacted even without digits.
 * Environment variables no longer authorize execution; commands are limited to known test runners unless `--allow-any-command`; the preflight follows the modules tests import.
 * `gate` decides on a saved ledger only after `--manifest` and `--repo` confirm it.
 * Stronger redaction of secrets in excerpts.

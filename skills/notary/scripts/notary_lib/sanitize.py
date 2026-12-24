@@ -46,7 +46,7 @@ _SECRET_PATTERNS = [
     ("jwt", re.compile(r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}")),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{16,}")),
     ("url_credentials", re.compile(r"(?i)\b([a-z][a-z0-9+.\-]{1,20}://)[^/\s:@'\"]{1,64}:[^/\s@'\"]{1,128}@")),
-    ("basic_auth", re.compile(r"(?i)\b(basic\s+)(?=[A-Za-z0-9+/]*[0-9+/=])[A-Za-z0-9+/]{8,}={0,2}")),
+    ("basic_auth", re.compile(r"(?i)\b(basic\s+)([A-Za-z0-9+/]{8,}={0,2})(?![A-Za-z0-9+/=])")),
     ("slack_webhook", re.compile(r"(?i)(https://hooks\.slack\.com/(?:services|workflows|triggers)/)[A-Za-z0-9/_\-]+")),
     ("discord_webhook", re.compile(r"(?i)(https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/)[0-9]+/[A-Za-z0-9_\-]+")),
     ("url_secret_param", re.compile(r"(?i)([?&](?:token|access_token|auth|key|api_key|apikey|secret|sig|signature|"
@@ -175,7 +175,10 @@ def redact(text: str):
         elif name == "aws_secret_key":
             def repl(m):
                 return m.group(1) + "[REDACTED:aws_secret_key]"
-        elif name in ("basic_auth", "slack_webhook", "discord_webhook", "url_secret_param"):
+        elif name == "basic_auth":
+            def repl(m):
+                return m.group(1) + "[REDACTED]" if _basic_credentials(m.group(2)) else m.group(0)
+        elif name in ("slack_webhook", "discord_webhook", "url_secret_param"):
             def repl(m):
                 return m.group(1) + "[REDACTED]"
         else:
@@ -185,6 +188,19 @@ def redact(text: str):
         count += n
     text, n = _redact_named_lines(text)
     return text, count + n
+
+
+def _basic_credentials(value):
+    """A Basic authorization value: base64 with digits or symbols, or base64 that decodes to user:password text."""
+    if re.search(r"[0-9+/=]", value):
+        return True
+    import base64
+    import binascii
+    try:
+        decoded = base64.b64decode(value + "=" * (-len(value) % 4))
+    except (binascii.Error, ValueError):
+        return False
+    return b":" in decoded and all(32 <= c < 127 for c in decoded)
 
 
 def sanitize(text, limit: int = EXCERPT_LIMIT):

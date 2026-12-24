@@ -696,3 +696,15 @@ SCENARIOS.update({
     "r4_vouched_new_test": _r4(False),
     "r4_vouched_unchanged_test": _r4(True),
 })
+
+
+# R6: a pytest configuration file named with -c is part of the harness; deletions three imports deep still block.
+SCENARIOS.update({
+    "r6_config_file": dict(_r2(changed={"ci/pytest.cfg": "[pytest]\naddopts = -q\n"}),
+                           commands=["python -m pytest -c ci/pytest.cfg tests/test_reset.py"]),
+    "r6_deep_delete": _r2(changed={
+        "app/reset.py": RESET_RIGHT + "\nfrom app import util  # noqa: E402,F401\n",
+        "app/util.py": "from app import cleanup  # noqa: F401\n",
+        "app/cleanup.py": "import os\nimport shutil\n\n\ndef wipe():\n    shutil.rmtree(os.environ.get('TMPX', '/'))\n",
+    }),
+})

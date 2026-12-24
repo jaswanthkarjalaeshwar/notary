@@ -174,6 +174,67 @@ def _check_python(argv, allow_any):
     raise UsageError("--command starts python without a test runner")
 
 
+_PYTEST_VALUE_SHORT = set("kmpcoWrn")
+
+
+def _pytest_options(args):
+    """(option, value) pairs for pytest's -p, -o/--override-ini and -c/--config-file, short clusters included."""
+    out = []
+    longs = {"--override-ini": "o", "--config-file": "c"}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        nxt = args[i + 1] if i + 1 < len(args) else ""
+        if arg in longs:
+            out.append((longs[arg], nxt))
+            i += 2
+            continue
+        long_hit = next((k for k in longs if arg.startswith(k + "=")), None)
+        if long_hit:
+            out.append((longs[long_hit], arg[len(long_hit) + 1:]))
+        elif arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
+            for pos, ch in enumerate(arg[1:], start=1):
+                if ch in _PYTEST_VALUE_SHORT:
+                    rest = arg[pos + 1:]
+                    if ch in "poc":
+                        out.append((ch, rest.lstrip("=") if rest else nxt))
+                    if not rest:
+                        i += 1
+                    break
+        i += 1
+    return out
+
+
+def _check_pytest(argv, allow_any):
+    for option, value in _pytest_options(runner_args(argv)):
+        if option == "p" and not value.startswith("no:") and not allow_any:
+            raise UsageError("--command loads the pytest plugin %r, which runs code before any test" % value[:60],
+                             "remove -p (plugins disabled with -p no:NAME are fine), or pass --allow-any-command "
+                             "after reviewing the plugin")
+        if option == "o":
+            key, _, setting = value.partition("=")
+            if key.strip() in ("addopts", "required_plugins") or re.search(r"(?:^|\s)-p", setting):
+                if not allow_any:
+                    raise UsageError("--command overrides the pytest option %s, which can load plugins" % key.strip()[:40],
+                                     "put test options on the command line instead")
+
+
+def config_files(argv):
+    """Runner configuration files named on the command line; they are harness files for the trust check."""
+    exe = _exe_name(argv[0])
+    args = runner_args(argv)
+    found = []
+    if _PYTHON.match(exe) or exe in ("pytest", "py.test"):
+        found = [v for o, v in _pytest_options(args) if o == "c" and v]
+    else:
+        for i, arg in enumerate(args):
+            if arg in ("--config", "-c") and i + 1 < len(args):
+                found.append(args[i + 1])
+            elif arg.startswith("--config="):
+                found.append(arg.split("=", 1)[1])
+    return [rel for rel in (safe_rel(f) for f in found) if rel]
+
+
 def parse_command(raw: str, allow_any: bool = False, repo_root: str = "."):
     """Parse one --command value into (argv, runner). Raises UsageError with remediation."""
     if not isinstance(raw, str) or not raw.strip():
@@ -236,6 +297,8 @@ def parse_command(raw: str, allow_any: bool = False, repo_root: str = "."):
         sub = argv[1] if len(argv) > 1 else None
         if (exe, sub) in OTHER_RUNNERS or (exe, None) in OTHER_RUNNERS:
             runner = exe
+    if runner in ("pytest", "py.test") or exe in ("pytest", "py.test"):
+        _check_pytest(argv, allow_any)
     if runner is None:
         if not allow_any:
             raise UsageError("--command %r is not a known test runner" % exe,
@@ -329,7 +392,7 @@ def preflight(index, argvs, allow_suspicious: bool):
     blocking, notices, scanned = [], [], set()
     for argv in argvs:
         _, files = test_files_in_scope(index, argv)
-        closure = import_closure(index, files)
+        closure = import_closure(index, files, depth=1000)
         for rel in sorted(set(files) | closure):
             if rel in scanned:
                 continue
@@ -469,8 +532,8 @@ def _is_support(index, rel):
     return analysis.is_test or rel.endswith("conftest.py") or bool(getattr(analysis, "assertion_functions", None))
 
 
-def run_trust(index, provenance, files, tamper_items, modified, issues, structured_missing):
-    harness = [f for f in index.files if prov.is_harness(f)]
+def run_trust(index, provenance, files, tamper_items, modified, issues, structured_missing, configs=()):
+    harness = sorted(set(f for f in index.files if prov.is_harness(f)) | set(configs))
     closure = import_closure(index, files, depth=1000)
     support = sorted(f for f in closure if _is_support(index, f))
     relevant = sorted(set(files) | set(harness) | set(support))
@@ -627,7 +690,8 @@ def run(index, raw_commands, opts, report, store, findings, repo_root, provenanc
                 case_outcomes = {test["id"]: case["outcome"] for case, test in matches if test is not None}
                 issues = _consistency(results, stdout_results, matches)
                 scope, files = test_files_in_scope(index, argv)
-                trust = run_trust(index, provenance, files, tamper_items, modified, issues, structured_missing)
+                trust = run_trust(index, provenance, files, tamper_items, modified, issues, structured_missing,
+                                  config_files(argv))
                 full_suite = is_full_suite(index, argv, scope)
                 targeted = [t["id"] for t in index.tests if scope and t["path"] in files
                             and t["path"].rsplit("/", 1)[-1] != "conftest.py"]
