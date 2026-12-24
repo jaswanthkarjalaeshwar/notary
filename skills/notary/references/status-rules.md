@@ -23,6 +23,7 @@ Each evidence item records its `kind` and `provenance`: observed (notary observe
 | G2 | not_applicable | The criterion is marked N/A or out of scope. |
 | G3 | blocked (requires_human_judgment) | Subjective wording with no measurable threshold ("intuitive", "fast" without a number). |
 | G4 | blocked (contradictory_criteria) | The criterion conflicts with another (opposite requirement words over the same terms, or incompatible numeric bounds). |
+| G5 | partially_verified (nothing_under_review) | Applied after the other rules: an item that would be verified when the diff is empty (`--base` names the current state, or the supplied diff lists no files). Nothing is under review, so no evidence can be independent of the change. |
 
 ## Implementation claims (implemented, fixed, refactored, other) and criteria
 

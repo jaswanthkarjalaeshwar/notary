@@ -509,8 +509,10 @@ def run_trust(index, provenance, files, tamper_items, modified, issues, structur
         reasons.append("structured_results_missing")
     if unknown:
         reasons.append("reachability_unknown")
+    vouched = [f for f in relevant if provenance.vouched_changed(f)]
     return {"independent": not reasons, "reasons": reasons,
             "agent_controlled_files": [{"path": f, "status": provenance.status(f)} for f in agent][:20],
+            "vouched_changed_files": vouched[:50],
             "support_files": support[:50], "reachability_unknown": unknown[:10],
             "tamper": tamper[:20], "consistency_issues": issues[:10]}
 

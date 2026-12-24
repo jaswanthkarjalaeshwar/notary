@@ -32,6 +32,10 @@ Each run gets a trust verdict (`dynamic.runs[].trust`). A run is independent onl
 
 To get independent results either run tests that existed before the change (pass `--base` so notary can compare them with git's objects) or review the new tests and vouch for them with `--trusted-tests PATH` (repeatable; a file or folder inside the repository). Vouching never overrides the tamper scan.
 
+The base is the caller's choice and the report says so: `scope.base` gives the commit, its commit time, whether it is an ancestor of HEAD and how many commits lie between them. Tests unchanged since that commit count as independent of the change, so the base must predate the work under review. When the diff is empty nothing is under review, so nothing is verified (rule G5) and the gate gives insufficient_evidence. The tamper and weakness scans cover every test, including tests unchanged since the base.
+
+Vouching is a caller claim too. `invocation.trusted_tests` lists, for each path, the files it covers and which of them changed since the base, and run trust lists the vouched files that changed (`vouched_changed_files`). A verified item that relies on them names them in `depends_on_vouching`, and the gate is then at most ready_with_exceptions.
+
 Running tests written by the party under review cannot prove correctness. Even trusted tests run in the same process as the code under review, which can still interfere with them in ways no pattern list can rule out. notary is built to catch mistakes, overclaiming and known tampering; it does not prove honesty against a determined adversary who controls the code being tested. "verified" means: a test independent of the change passed when notary ran it, and no tampering was found.
 
 ## Results

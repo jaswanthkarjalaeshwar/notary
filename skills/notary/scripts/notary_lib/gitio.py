@@ -162,6 +162,34 @@ class Git:
             raise UsageError("could not resolve git revision: %s" % ref)
         return sha
 
+    def commit_time(self, sha):
+        """Committer time of a commit as ISO 8601 UTC, parsed from ``cat-file commit`` (runs no helpers)."""
+        if not _SHA_RE.match(sha or ""):
+            return None
+        out = self.ok(["cat-file", "commit", sha], max_stdout=4_000_000)
+        if not out:
+            return None
+        for line in out.split(b"\n"):
+            if not line:
+                break
+            if line.startswith(b"committer "):
+                parts = line.rsplit(b" ", 2)
+                if len(parts) == 3 and parts[1].isdigit():
+                    import datetime
+                    stamp = datetime.datetime.fromtimestamp(int(parts[1]), datetime.timezone.utc)
+                    return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return None
+
+    def ancestry(self, base, head):
+        """(base is an ancestor of head, number of commits in head that base lacks); None values when unknown."""
+        if not (_SHA_RE.match(base or "") and _SHA_RE.match(head or "")):
+            return None, None
+        res = self.run(["merge-base", "--is-ancestor", base, head])
+        ancestor = None if (res.error or res.timed_out or res.returncode not in (0, 1)) else res.returncode == 0
+        out = self.ok(["rev-list", "--count", base + ".." + head])
+        count = int(out.strip()) if out and out.strip().isdigit() else None
+        return ancestor, count
+
     def ls_files(self):
         """Tracked plus untracked-not-ignored files, relative to the analysed root. Reads no file content."""
         out = self.ok(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])

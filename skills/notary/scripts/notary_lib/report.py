@@ -174,6 +174,14 @@ def render_markdown(report, detail="summary"):
         if scope.get("diff"):
             repo_line += " | Diff: %s" % _cell(scope["diff"], 80)
         lines.append(repo_line)
+    base = scope.get("base")
+    if isinstance(base, dict) and base.get("commit"):
+        lines.append("Base: %s%s, chosen by the caller. Tests unchanged since this commit count as independent of the "
+                     "change, so it must predate the work under review." % (
+                         _cell(base["commit"][:12], 12),
+                         " (committed %s)" % _cell(base["committed_at"], 25) if base.get("committed_at") else ""))
+    if scope.get("diff_empty"):
+        lines.append("The diff is empty: nothing is under review, so nothing is verified.")
     dyn = report.get("dynamic")
     if dyn:
         lines.append("Dynamic verification: %s%s" % (dyn["state"].replace("_", " "),
@@ -192,11 +200,19 @@ def render_markdown(report, detail="summary"):
                          "tests ran in the same process as the code under review, so it does not prove honesty against "
                          "a determined adversary who controls that code.")
             lines.append("")
-        for reason in gate["reasons"][: (8 if detail == "summary" else 50)]:
+        claims = [r for r in gate["reasons"] if r.startswith("Caller claim")]
+        for reason in [r for r in gate["reasons"] if not r.startswith("Caller claim")][: (8 if detail == "summary" else 50)]:
             lines.append("* " + _cell(reason, 300))
         for ex in gate.get("exceptions", [])[: (8 if detail == "summary" else 50)]:
-            lines.append("* Exception: %s (%s): %s" % (_cell(ex.get("entry") or "inputs", 40), _cell(ex.get("reason"), 60),
+            subject = ex.get("entry") or ("caller claims" if ex.get("status") == "caller_claim" else "inputs")
+            lines.append("* Exception: %s (%s): %s" % (_cell(subject, 40), _cell(ex.get("reason"), 60),
                                                         _cell(ex.get("uncertainty"), 200)))
+        if claims:
+            lines.append("")
+            lines.append("Caller claims (notary records them and does not check them):")
+            lines.append("")
+            for claim in claims[:20]:
+                lines.append("* " + _cell(claim, 500))
         lines.append("")
     summary = report.get("summary") or {}
     if summary.get("by_status"):

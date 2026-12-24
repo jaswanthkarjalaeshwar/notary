@@ -52,6 +52,7 @@ RULES = {
     "N1": "The claimed integration code is missing or a placeholder.",
     "N2": "Local integration code exists, but the live third-party behaviour cannot be observed locally.",
     "F1": "Performance claims need a measurement against a baseline; notary does not benchmark.",
+    "G5": "Nothing under review: the diff is empty, so no evidence can be independent of the change.",
 }
 
 RULE_STATUS = {
@@ -62,7 +63,7 @@ RULE_STATUS = {
     "A1": "failed", "A2": "verified", "A3": "partially_verified", "A4": "untested",
     "D1": "failed", "D2": "verified", "D3": "partially_verified", "D4": "untested",
     "R1": "failed", "R2": "verified", "R3": "untested",
-    "P1": "blocked", "N1": "failed", "N2": "blocked", "F1": "blocked",
+    "P1": "blocked", "N1": "failed", "N2": "blocked", "F1": "blocked", "G5": "partially_verified",
 }
 # Rules whose verified status must be backed by execution evidence from this run.
 EXECUTION_RULES = {"I6", "T1"}
@@ -86,6 +87,8 @@ _DEPLOY_FILES = re.compile(r"(?:^|/)(?:Dockerfile|docker-compose\.ya?ml|vercel\.
 _DOC_WORDS = {"readme", "docs", "doc", "documentation", "document", "documented", "guide", "setup", "usage",
               "instructions", "section", "changelog", "step", "steps", "api"}
 ENV_CLASSES = ("missing_dependency", "environment", "timeout", "executable_missing")
+EMPTY_DIFF_NOTE = ("The diff is empty, so nothing is under review and no evidence can be independent of the change. "
+                   "Check that the base names a commit from before the work.")
 IN_PROCESS_NOTE = ("The test ran in the same process as the code under review; notary found no known tampering, "
                    "which is not proof of honesty.")
 _INTEGRITY_BLOCKING = {"no_assertions", "trivial_assertion", "skipped_test", "early_return", "disabled_assertion",
@@ -120,7 +123,7 @@ class LedgerBuilder:
 
         def rec_for(test_id):
             return out.setdefault(test_id, {"outcomes": [], "evidence": [], "failure_class": None,
-                                            "independent_pass": False, "untrusted_reasons": []})
+                                            "independent_pass": False, "untrusted_reasons": [], "vouched": set()})
 
         for run in self.runs:
             trust = run.get("trust") or {"independent": True, "reasons": []}
@@ -143,6 +146,7 @@ class LedgerBuilder:
                 if outcome in ("passed", "xpass"):
                     if trust.get("independent"):
                         rec["independent_pass"] = True
+                        rec["vouched"].update(trust.get("vouched_changed_files") or [])
                     else:
                         from .dynamic import describe_untrusted
                         reason = describe_untrusted(trust)
@@ -395,7 +399,7 @@ class LedgerBuilder:
             return None
         fine = [o for o in rec["outcomes"] if o != "passed_coarse"]
         base = {"evidence": rec["evidence"], "failure_class": rec.get("failure_class"),
-                "untrusted_reasons": rec.get("untrusted_reasons", [])}
+                "untrusted_reasons": rec.get("untrusted_reasons", []), "vouched": sorted(rec.get("vouched") or [])}
         if rec.get("flaky"):
             return dict(base, outcome="flaky")
         if any(o in ("failed", "error") for o in fine):
@@ -424,6 +428,14 @@ class LedgerBuilder:
                 event="criteria:%d" % entry["line"], excerpt=entry["text"], provenance="user_supplied",
                 method="extraction"))
         status, rule, reason = self._decide(entry, ctx)
+        if status == "verified" and self.diff_info.get("empty"):
+            ctx["uncertainty"] = [u for u in ctx["uncertainty"] if u != IN_PROCESS_NOTE]
+            ctx["uncertainty"].append(EMPTY_DIFF_NOTE + " Without that, rule %s would apply." % rule)
+            ctx["vouched"] = []
+            status, rule, reason = "partially_verified", "G5", "nothing_under_review"
+        if status == "verified" and ctx.get("vouched"):
+            ctx["uncertainty"].append("Verified only because the caller vouched for test files that changed since the "
+                                      "base: %s." % ", ".join(ctx["vouched"][:5]))
         return self._entry(entry, ctx, status, rule, reason)
 
     def _decide(self, entry, ctx):
@@ -609,6 +621,7 @@ class LedgerBuilder:
                      and r["relation"] != "imports_file"]
         if qualified and explicit_trace and not stub:
             ctx["uncertainty"].append(IN_PROCESS_NOTE)
+            ctx["vouched"] = sorted({f for r in qualified for f in r["runtime"].get("vouched") or []})
             return "verified", "I6", "related_test_passed"
         # Partial: explain precisely what is missing.
         if not related:
@@ -729,6 +742,8 @@ class LedgerBuilder:
                 ctx["uncertainty"].append("Tests passed, but %s." % "; ".join(caveats))
                 return "partially_verified", "T3", "passed_with_caveats"
             ctx["uncertainty"].append(IN_PROCESS_NOTE)
+            ctx["vouched"] = sorted({f for r in independent_full for f in (r.get("trust") or {}).get(
+                "vouched_changed_files") or []})
             return "verified", "T1", "tests_passed_here"
         usable = [a for a in self.artifacts if a.get("usable")]
         unusable = [a for a in self.artifacts if not a.get("usable")]
@@ -989,6 +1004,7 @@ class LedgerBuilder:
             "status": status,
             "rule": rule,
             "status_reason": reason,
+            "depends_on_vouching": list(ctx.get("vouched") or []) if status == "verified" else [],
             "uncertainty": [sanitize(u, 300)["text"] for u in ctx["uncertainty"]],
             "basis": "derived",
         }

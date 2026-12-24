@@ -293,7 +293,7 @@ def cmd_gate(args, ctx):
         report.security_event("ledger_unverified", "; ".join(checks)[:300], "decision_capped", key="unverified")
     evidence = {e["id"]: e for e in ledger.get("evidence", [])}
     decision = gate.decide(ledger["ledger"], ledger.get("findings", []), ledger.get("security_events", []), policy, ref,
-                           evidence, ledger_verified=verified)
+                           evidence, ledger_verified=verified, review=gate.review_from_report(ledger))
     if decision["inconsistent_entries"]:
         report.security_event("ledger_inconsistent", "%d ledger entries are not backed by the ledger's own evidence" %
                               len(decision["inconsistent_entries"]), "treated_as_untested", key="inconsistent")

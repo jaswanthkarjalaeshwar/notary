@@ -33,6 +33,8 @@ The implementation agent is assumed to be possibly wrong and possibly adversaria
 | Resource exhaustion | File, byte and input caps; token budget in the JS tokenizer; command timeouts and output caps | yes |
 | Overwriting user files | Atomic writes only to explicit paths; refuses existing files without `--overwrite` | yes |
 | Cross-tool trust (impact reports) | Minimal schema check; only repository-relative existing paths are used; risk and verdict fields are ignored | yes |
+| A base chosen after the work started, or an empty diff, so the agent's own tests look like pre-existing ones | The report states the base commit as chosen by the caller with its commit time and distance to HEAD; an empty diff verifies nothing and gives insufficient_evidence; the tamper and weakness scans cover tests unchanged since the base | yes; whether the base predates the work is the caller's responsibility |
+| Vouching flags used to wave changed tests through | `--trusted-tests` and `--accept-host-execution` are listed as caller claims in the gate reasons, the Markdown decision block and the JSON invocation, with the files covered and which changed since the base; verified items that rely on vouched changed tests keep the gate at ready_with_exceptions or below | yes |
 
 ## Residual risks
 

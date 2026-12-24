@@ -81,11 +81,29 @@ class Provenance:
         return any(rel == t or rel.startswith(t.rstrip("/") + "/") for t in self.trusted)
 
     def status(self, rel: str) -> str:
+        if self.vouched(rel):
+            return "vouched_by_user"
+        return self.base_status(rel)
+
+    def vouched_changed(self, rel: str) -> bool:
+        """Vouched for by the caller although it changed since the base (or no base was observed)."""
+        return self.vouched(rel) and self.base_status(rel) in ("unknown_no_base", "added_in_review", "changed_in_review")
+
+    def vouch_summary(self, files):
+        """For each --trusted-tests path: the repository files it covers and which of them changed since the base."""
+        out = []
+        for path in self.trusted:
+            covered = sorted(f for f in files if f == path or f.startswith(path.rstrip("/") + "/"))
+            changed = [f for f in covered if self.base_status(f) in ("unknown_no_base", "added_in_review",
+                                                                     "changed_in_review")]
+            out.append({"path": path, "files": covered[:200], "changed_since_base": changed[:200]})
+        return out
+
+    def base_status(self, rel: str) -> str:
+        """Status relative to the base revision, ignoring --trusted-tests."""
         if rel in self._cache:
             return self._cache[rel]
-        if self.vouched(rel):
-            result = "vouched_by_user"
-        elif self.base_entries is None:
+        if self.base_entries is None:
             result = "unknown_no_base"
         elif rel not in self.base_entries:
             result = "added_in_review"

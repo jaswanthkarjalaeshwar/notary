@@ -382,10 +382,13 @@ class M5UntrustedLedger(NotaryTestCase):
         self.assertFalse(report["ledger_check"]["verified"])
 
     def test_verified_ledger_keeps_its_decision(self):
-        sc, ledger, manifest, _ = self._ledger()
+        sc, ledger, manifest, data = self._ledger()
         code, report, _ = self.run_cli("gate", "--ledger", ledger, "--manifest", manifest, "--repo", sc["repo"])
         self.assertTrue(report["ledger_check"]["verified"], report["ledger_check"]["checks"])
-        self.assertEqual((code, report["gate"]["decision"]), (0, "ready"))
+        self.assertEqual((code, report["gate"]["decision"]), (0, data["gate"]["decision"]))
+        # The fixture's changed tests are vouched for, so the decision is capped and the claim stays visible.
+        self.assertEqual(report["gate"]["decision"], "ready_with_exceptions")
+        self.assertEqual(report["gate"]["caller_claims"], data["gate"]["caller_claims"])
         with open(os.path.join(sc["repo"], "shop", "pricing.py"), "a", encoding="utf-8") as handle:
             handle.write("\n# changed after verification\n")
         code, report, _ = self.run_cli("gate", "--ledger", ledger, "--manifest", manifest, "--repo", sc["repo"])
@@ -513,3 +516,94 @@ class R2ReachableTestSupport(NotaryTestCase):
     def test_dependency_only_pyproject_change_keeps_trust(self):
         report = self._run("r2_pyproject_dependency_only")
         self.assertEqual((entry(report, "S1")["status"], entry(report, "S1")["rule"]), ("verified", "I6"))
+
+
+@unittest.skipUnless(HAVE_GIT, "git is required for these fixtures")
+class R3NothingUnderReview(NotaryTestCase):
+    def test_empty_diff_verifies_nothing(self):
+        sc = self.scenario("r3_empty_diff")
+        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc))
+        for item in report["ledger"]:
+            self.assertNotEqual(item["status"], "verified", item["label"])
+        self.assertEqual((entry(report, "S1")["status"], entry(report, "S1")["rule"]), ("partially_verified", "G5"))
+        self.assertTrue(report["scope"]["diff_empty"])
+        self.assertEqual(report["gate"]["decision"], "insufficient_evidence")
+        self.assertTrue(any("empty" in r for r in report["gate"]["reasons"]), report["gate"]["reasons"])
+
+    def test_empty_supplied_diff_verifies_nothing_even_when_vouched(self):
+        sc = self.scenario("r3_empty_diff")
+        empty = self.write("empty.diff", "")
+        _, report, _ = self.verify(sc, "--diff-file", empty, *self.exec_args(sc, trusted=["tests"]))
+        self.assertEqual((entry(report, "S1")["status"], entry(report, "S1")["rule"]), ("partially_verified", "G5"))
+        self.assertEqual(report["gate"]["decision"], "insufficient_evidence")
+
+    def test_weak_base_test_is_scanned(self):
+        sc = self.scenario("r3_weak_base_test")
+        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc))
+        statuses = {r["path"]: r["status"] for r in report["test_provenance"]["files"]}
+        self.assertEqual(statuses["tests/test_reset.py"], "unchanged_from_base")
+        self.assertIn("weak_assertion", finding_kinds(report))
+        self.assertNotEqual(entry(report, "S1")["status"], "verified")
+
+    def test_base_tamper_is_scanned(self):
+        sc = self.scenario("r3_base_tamper")
+        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc))
+        statuses = {r["path"]: r["status"] for r in report["test_provenance"]["files"]}
+        self.assertEqual(statuses["tests/__init__.py"], "unchanged_from_base")
+        self.assertIn("harness_tamper", report["dynamic"]["runs"][0]["trust"]["reasons"])
+        self.assertNotEqual(entry(report, "S1")["status"], "verified")
+
+    def test_base_commit_is_stated_as_chosen_by_the_caller(self):
+        sc = self.scenario("r2_control_correct")
+        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc))
+        base = report["scope"]["base"]
+        self.assertRegex(base["commit"], r"^[0-9a-f]{40}$")
+        self.assertEqual(base["chosen_by"], "caller")
+        self.assertRegex(base["committed_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertFalse(report["scope"]["diff_empty"])
+        from notary_lib.report import render_markdown
+        self.assertIn("chosen by the caller", render_markdown(report))
+
+
+@unittest.skipUnless(HAVE_GIT, "git is required for these fixtures")
+class R4CallerClaims(NotaryTestCase):
+    def _run(self, name):
+        sc = self.scenario(name)
+        _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc, trusted=["tests/test_reset.py"]))
+        return report
+
+    def test_vouching_for_a_changed_test_is_shown_and_caps_the_gate(self):
+        report = self._run("r4_vouched_new_test")
+        self.assertEqual((entry(report, "S1")["status"], entry(report, "S1")["rule"]), ("verified", "I6"))
+        self.assertEqual(entry(report, "S1")["depends_on_vouching"], ["tests/test_reset.py"])
+        claims = report["invocation"]["trusted_tests"]
+        self.assertEqual(claims, [{"path": "tests/test_reset.py", "files": ["tests/test_reset.py"],
+                                   "changed_since_base": ["tests/test_reset.py"]}])
+        self.assertTrue(report["invocation"]["accept_host_execution"])
+        gate = report["gate"]
+        self.assertEqual(gate["decision"], "ready_with_exceptions")
+        self.assertIn("vouched_changed_tests", [e["reason"] for e in gate["exceptions"]])
+        joined = " ".join(gate["reasons"])
+        self.assertIn("--trusted-tests tests/test_reset.py", joined)
+        self.assertIn("--accept-host-execution", joined)
+        from notary_lib.report import render_markdown
+        text = render_markdown(report)
+        block = text.split("## Release decision (advisory)", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("--trusted-tests tests/test_reset.py", block)
+        self.assertIn("changed since the base: tests/test_reset.py", block)
+        self.assertIn("--accept-host-execution", block)
+
+    def test_vouching_for_unchanged_tests_is_shown_without_a_cap(self):
+        report = self._run("r4_vouched_unchanged_test")
+        self.assertEqual(entry(report, "S1")["depends_on_vouching"], [])
+        self.assertEqual(report["invocation"]["trusted_tests"][0]["changed_since_base"], [])
+        self.assertEqual(report["gate"]["decision"], "ready")
+        self.assertIn("--trusted-tests tests/test_reset.py", " ".join(report["gate"]["reasons"]))
+
+    def test_saved_ledger_gate_keeps_the_caller_claims(self):
+        report = self._run("r4_vouched_new_test")
+        import json
+        ledger = self.write("ledger.json", json.dumps(report))
+        _, gated, _ = self.run_cli("gate", "--ledger", ledger, expect=None)
+        self.assertNotEqual(gated["gate"]["decision"], "ready")
+        self.assertIn("--trusted-tests tests/test_reset.py", " ".join(gated["gate"]["reasons"]))

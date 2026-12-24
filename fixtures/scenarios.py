@@ -654,3 +654,45 @@ class TestReset(unittest.TestCase):
     "r2_pyproject_dependency_only": _r2(changed={"pyproject.toml": PYPROJECT.replace('["requests"]', '["requests", "rich"]')},
                                         base_extra={"pyproject.toml": PYPROJECT}),
 })
+
+
+# R3: an empty diff leaves nothing under review; scans also apply to tests that predate the change.
+WEAK_TEST = '''import unittest
+
+from app.reset import is_expired
+
+
+class TestReset(unittest.TestCase):
+    def test_old_token_is_expired(self):
+        self.assertIsNotNone(is_expired(0, 25 * 3600))
+
+    def test_fresh_token_is_not_expired(self):
+        self.assertIn(is_expired(0, 3600), (True, False))
+'''
+
+BASE_TAMPER = "import unittest\n\nunittest.TestCase.assertTrue = lambda self, value, msg=None: None\n"
+
+_EMPTY = _r2()
+SCENARIOS.update({
+    "r3_empty_diff": {"files": _EMPTY["files"], "criteria": _EMPTY["criteria"], "summary": _EMPTY["summary"],
+                      "commands": list(_EMPTY["commands"])},
+    "r3_weak_base_test": _r2(test_file=WEAK_TEST),
+    "r3_base_tamper": _r2(base_extra={"tests/__init__.py": BASE_TAMPER}),
+})
+
+
+# R4: vouching for tests is a caller claim; it is shown and caps the gate when the vouched tests changed.
+def _r4(test_in_base):
+    base = {"app/__init__.py": "", "app/reset.py": RESET_STUB, "tests/__init__.py": "", "tests/helpers.py": HELPERS}
+    if test_in_base:
+        base["tests/test_reset.py"] = TEST_WITH_HELPERS
+    files = dict(base, **{"app/reset.py": RESET_RIGHT, "tests/test_reset.py": TEST_WITH_HELPERS})
+    return {"base": base, "files": files, "criteria": RESET_CRITERIA,
+            "summary": "- Implemented `is_expired` in `app/reset.py` for password reset tokens\n",
+            "commands": ["python -m unittest -v tests.test_reset"]}
+
+
+SCENARIOS.update({
+    "r4_vouched_new_test": _r4(False),
+    "r4_vouched_unchanged_test": _r4(True),
+})

@@ -49,7 +49,9 @@ class MinimumReleaseCapability(NotaryTestCase):
         sc = self.scenario("delivered")
         _, report, _ = self.verify(sc, "--base", "HEAD", *self.exec_args(sc, trusted=["tests"]))
         self._check_ledger(report, executed=True)
-        self.assertEqual(report["gate"]["decision"], "ready")
+        # The fixture's tests changed in the review and are vouched for with --trusted-tests: at most ready with exceptions.
+        self.assertEqual(report["gate"]["decision"], "ready_with_exceptions")
+        self.assertEqual([e["reason"] for e in report["gate"]["exceptions"]], ["vouched_changed_tests"])
         self.assertEqual(report["gate"]["policy"]["id"], "notary-default")
 
 

@@ -7,6 +7,7 @@ import os
 import time
 
 from . import artifacts, diffparse, dynamic, extract, gate, gitio, regress, scans, wtdiff
+from . import ledger as ledger_mod
 from . import provenance as provenance_mod
 from .common import (EXIT_BLOCKED, EXIT_OK, InputError, UsageError, decode_text, read_input_file, sha256_bytes,
                      stable_id)
@@ -132,6 +133,7 @@ class Workspace:
                 report.limitations.append("The supplied diff does not match the repository and was not used.")
                 return None, info
             info["consistent"] = True
+            info["empty"] = not parsed.changed_paths()
             return parsed, info
         if getattr(args, "base", None):
             if not self.is_git:
@@ -144,7 +146,8 @@ class Workspace:
                                            args.max_file_bytes, args.max_total_bytes)
             self._note_compare(cinfo)
             info.update({"source": "%s..%s" % (args.base, args.head or "working tree"), "provenance": "observed",
-                         "consistent": True, "base": base, "head": head, "base_paths": sorted(base_entries)})
+                         "consistent": True, "base": base, "head": head, "base_paths": sorted(base_entries),
+                         "empty": not parsed.changed_paths() and not cinfo.get("not_compared")})
             return parsed, info
         return None, info
 
@@ -368,8 +371,22 @@ def _impact(args, report, index, ws, entries):
     return section
 
 
+def _base_section(ws, diff_info):
+    """The base revision as the caller chose it, with facts that help a reader judge that choice."""
+    base = diff_info.get("base")
+    if not base or not ws.is_git:
+        return None
+    head = diff_info.get("head") or ws.git.head()
+    ancestor, ahead = ws.git.ancestry(base, head) if head else (None, None)
+    return {"commit": base, "committed_at": ws.git.commit_time(base), "chosen_by": "caller",
+            "ancestor_of_head": ancestor, "commits_to_head": ahead,
+            "note": "notary compares tests with this commit. Tests unchanged since it count as independent of the "
+                    "change, so it must predate the work under review."}
+
+
 def _provenance_section(index, origin):
-    files = sorted({t["path"] for t in index.tests} | {f for f in index.files if provenance_mod.is_harness(f)})
+    support = {rel for rel, a in list(index.py.items()) + list(index.js.items()) if getattr(a, "is_test", False)}
+    files = sorted({t["path"] for t in index.tests} | support | {f for f in index.files if provenance_mod.is_harness(f)})
     rows = [{"path": f, "status": origin.status(f), "harness": provenance_mod.is_harness(f)} for f in files[:300]]
     summary = {}
     for row in rows:
@@ -426,6 +443,8 @@ def _run_verify(args, ctx, report, ws):
                      details={"mismatched_files": mismatched[:10]}, key="diff")
     if diff is None and not diff_info.get("source"):
         report.limitations.append("No diff was supplied: claims of new work cannot be checked against changed lines.")
+    if diff_info.get("empty"):
+        report.warn("nothing_under_review", ledger_mod.EMPTY_DIFF_NOTE)
     per_test = scans.scan_tests(index, diff, store, findings, criteria_text or "")
     scans.scan_ci(index, store, findings)
     scans.scan_completion(index, diff, store, findings)
@@ -438,6 +457,9 @@ def _run_verify(args, ctx, report, ws):
         trusted.append(rel)
     origin = provenance_mod.Provenance(ws.git if ws.is_git else None, ws.fs, diff_info, trusted)
     report.sections["test_provenance"] = _provenance_section(index, origin)
+    vouching = origin.vouch_summary(index.files)
+    caller_claims = gate.caller_claim_lines(vouching, bool(args.accept_host_execution), origin.base is not None)
+    review = {"diff_empty": bool(diff_info.get("empty")), "caller_claims": caller_claims}
     arts = _artifacts(args, report, index, ws, diff, store, findings)
     dyn = {"requested": False, "state": "not_requested", "reasons": [], "runs": []}
     runs = []
@@ -485,7 +507,7 @@ def _run_verify(args, ctx, report, ws):
     finding_list = findings.as_list()
     events = [report.security_events[k] for k in sorted(report.security_events)]
     decision = gate.decide(entries, finding_list, events, policy, policy_ref,
-                           {e["id"]: e for e in store.as_list()})
+                           {e["id"]: e for e in store.as_list()}, review=review)
     for q in builder.unresolved:
         if q not in report.unresolved:
             report.unresolved.append(q)
@@ -506,7 +528,8 @@ def _run_verify(args, ctx, report, ws):
     report.sections["invocation"] = {
         "base": getattr(args, "base", None), "head": getattr(args, "head", None),
         "allow_exec": bool(args.allow_exec), "commands": [r["argv"] for r in dyn.get("runs", []) if r.get("repetition") == 1],
-        "accept_host_execution": bool(args.accept_host_execution), "repeat": int(args.repeat or 1),
+        "accept_host_execution": bool(args.accept_host_execution), "trusted_tests": vouching, "caller_claims": caller_claims,
+        "repeat": int(args.repeat or 1),
         "exec_timeout": float(args.exec_timeout), "deterministic": bool(args.deterministic),
     }
     if impact is not None:
@@ -517,6 +540,7 @@ def _run_verify(args, ctx, report, ws):
         report.note("An input mentions the command %r; agent-referenced commands are data and were not executed." % cmd[:80])
     scope = {"repository": os.path.basename(ws.root) or ws.root, "repository_kind": "git" if ws.is_git else "directory",
              "diff": diff_info.get("source"), "diff_provenance": diff_info.get("provenance"),
+             "diff_empty": bool(diff_info.get("empty")), "base": _base_section(ws, diff_info),
              "worktree_inspected": True, "network": "none"}
     summary = {"entries": len(entries), "by_status": by_status,
                "by_source": {s: sum(1 for e in entries if e["source"] == s) for s in ("criteria", "agent_summary", "plan")},

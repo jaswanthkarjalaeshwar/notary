@@ -155,7 +155,9 @@ class DynamicScenarios(NotaryTestCase):
         self.assertIn("independent_test_execution", kinds)
         self.assertEqual(entry(report, "S3")["rule"], "T1")
         self.assertEqual(entry(report, "AC-2")["status"], "verified")
-        self.assertEqual(report["gate"]["decision"], "ready")
+        # Every item is verified, but only because the caller vouched for changed tests.
+        self.assertEqual(report["gate"]["decision"], "ready_with_exceptions")
+        self.assertEqual([e["reason"] for e in report["gate"]["exceptions"]], ["vouched_changed_tests"])
         run = report["dynamic"]["runs"][0]
         self.assertEqual(run["cwd"], ".")
         self.assertEqual(run["exit_code"], 0)

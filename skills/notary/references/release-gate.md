@@ -9,7 +9,7 @@ A saved ledger is untrusted input. `gate` decides on it only after confirming th
 * ready: every evaluated item is verified and nothing blocks.
 * ready_with_exceptions: no failures and no untested items; the remaining items are documented exceptions the policy accepts (partially verified items, items that need a person or an external system).
 * not_ready: an item failed, or a finding at or above the policy's severity floor exists.
-* insufficient_evidence: items are untested, blocked for reasons the policy does not accept (for example contradictory criteria), too few items are verified, or there was nothing to evaluate.
+* insufficient_evidence: items are untested, blocked for reasons the policy does not accept (for example contradictory criteria), too few items are verified, there was nothing to evaluate, or the diff is empty so nothing is under review.
 
 ## Procedure
 
@@ -21,8 +21,11 @@ A saved ledger is untrusted input. `gate` decides on it only after confirming th
 6. Every remaining non-verified item must be in `exceptions.allowed_statuses`; it becomes a documented exception.
 7. insufficient_evidence if behavioural items exist (implemented, fixed, refactored, tests added, tests pass, integrations, performance, criteria of those types) and no item is verified by an independent test run (I6 or T1). Static verification alone never gives ready for a change in behaviour.
 8. insufficient_evidence if there are exceptions and the verified share is below `insufficient_evidence.min_verified_ratio`, or if there are more than `exceptions.max_exceptions`. Static verifications of behavioural items (A2) do not count toward the share.
-9. A run that modified the repository adds an exception, so the decision is at most ready_with_exceptions.
+9. A run that modified the repository adds an exception, so the decision is at most ready_with_exceptions. So does a verified item that relies on tests the caller vouched for with `--trusted-tests` although they changed since the base (exception `vouched_changed_tests`).
 10. With no exceptions: ready, unless inputs contained instruction-like text and `security.instruction_events_downgrade_ready` is true, which gives ready_with_exceptions so a person reviews it.
+11. Whatever the steps above decide, an empty diff (`--base` names the current state, or the supplied diff lists no files) gives insufficient_evidence: nothing is under review, so no evidence can be independent of the change.
+
+Caller claims: `--trusted-tests` and `--accept-host-execution` vouch for things notary does not check. Each one is listed in the gate reasons (`gate.caller_claims`), in the decision block of the Markdown report and in `invocation`, with the files each `--trusted-tests` path covers and which of them changed since the base. `gate` on a saved ledger rebuilds these lines from the ledger's structured fields.
 
 ## Default policy (`assets/policies/default.json`, id notary-default, version 1.0.0)
 

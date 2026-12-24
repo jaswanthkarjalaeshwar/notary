@@ -128,9 +128,58 @@ def consistency_issues(entries, evidence_by_id):
     return issues
 
 
-def decide(entries, findings, security_events, policy, policy_ref, evidence_by_id=None, ledger_verified=True):
+EMPTY_DIFF_REASON = ("The diff is empty: nothing is under review, so no evidence can be independent of the change. "
+                     "Check that the base names a commit from before the work.")
+
+
+def caller_claim_lines(vouching, accept_host_execution, has_base):
+    """Gate reasons for the flags with which the caller vouches for something notary does not check."""
+    lines = []
+    for item in vouching:
+        files = item.get("files") or []
+        changed = item.get("changed_since_base") or []
+        shown = ", ".join(files[:5]) + (" and %d more" % (len(files) - 5) if len(files) > 5 else "")
+        if has_base:
+            changed_text = "changed since the base: %s" % (", ".join(changed[:5]) + (
+                " and %d more" % (len(changed) - 5) if len(changed) > 5 else "") if changed else "none")
+        else:
+            changed_text = "no base was given, so all of them count as changed since the base"
+        lines.append("Caller claim --trusted-tests %s: the caller vouched for %d file(s) (%s); %s." % (
+            item.get("path"), len(files), shown or "none", changed_text))
+    if accept_host_execution:
+        lines.append("Caller claim --accept-host-execution: the caller accepted running tests on this host without an "
+                     "isolation signal notary could detect.")
+    return lines
+
+
+def review_from_report(report):
+    """Rebuild the review facts of a saved ledger from its structured fields (never from its free text)."""
+    from .fsguard import safe_rel
+    scope = report.get("scope") if isinstance(report.get("scope"), dict) else {}
+    inv = report.get("invocation") if isinstance(report.get("invocation"), dict) else {}
+    vouching = []
+    for item in inv.get("trusted_tests") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not safe_rel(item["path"]):
+            continue
+        clean = lambda xs: [x for x in xs if isinstance(x, str) and safe_rel(x)][:200] if isinstance(xs, list) else []
+        vouching.append({"path": safe_rel(item["path"]), "files": clean(item.get("files")),
+                         "changed_since_base": clean(item.get("changed_since_base"))})
+    has_base = isinstance(scope.get("base"), dict)
+    return {"diff_empty": scope.get("diff_empty") is True,
+            "caller_claims": caller_claim_lines(vouching, inv.get("accept_host_execution") is True, has_base)}
+
+
+def decide(entries, findings, security_events, policy, policy_ref, evidence_by_id=None, ledger_verified=True,
+           review=None):
     evidence_by_id = evidence_by_id if evidence_by_id is not None else {}
+    review = review or {}
     result = _decide(entries, findings, security_events, policy, policy_ref, evidence_by_id)
+    if review.get("diff_empty"):
+        result["decision"] = "insufficient_evidence"
+        result["reasons"].insert(0, EMPTY_DIFF_REASON)
+    claims = list(review.get("caller_claims") or [])
+    result["caller_claims"] = claims
+    result["reasons"].extend(claims)
     result["ledger_verified"] = bool(ledger_verified)
     if not ledger_verified:
         result["unverified_decision"] = result["decision"]
@@ -224,6 +273,12 @@ def _decide(entries, findings, security_events, policy, policy_ref, evidence_by_
         result["decision"] = "insufficient_evidence"
         reasons.append("%d exceptions exceed the policy maximum of %d." % (len(exceptions), ex["max_exceptions"]))
         return result
+    vouched = sorted({f for e, s in considered if s == "verified" for f in (e.get("depends_on_vouching") or [])})
+    if vouched:
+        exceptions.append({"entry": None, "id": None, "status": "caller_claim", "reason": "vouched_changed_tests",
+                           "uncertainty": "Verified items rely on tests the caller vouched for although they changed "
+                                          "since the base (%s); notary cannot tell whether they are independent of the "
+                                          "change." % ", ".join(vouched[:5])})
     modified = [ev for ev in security_events if ev.get("kind") == "repository_modified_during_execution"]
     if modified:
         exceptions.append({"entry": None, "id": None, "status": "security_event",
