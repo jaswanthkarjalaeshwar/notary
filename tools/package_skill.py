@@ -45,7 +45,7 @@ def main(argv):
     parser.add_argument("--out", default=os.path.join(ROOT, "dist", "notary-skill.zip"))
     args = parser.parse_args(argv)
     digest, count = build(args.out)
-    print("%s  %s (%d files)" % (digest, os.path.relpath(args.out, ROOT).replace("\\", "/"), count))
+    print("%s  %s (%d files)" % (digest, args.out, count))
     return 0
 
 

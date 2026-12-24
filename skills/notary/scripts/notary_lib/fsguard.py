@@ -114,7 +114,7 @@ class RepoFS:
     """Read-only access to files under one canonical root."""
 
     def __init__(self, root: str, max_file_bytes: int, max_total_bytes: int, max_files: int):
-        self.root = root
+        self.root = os.path.realpath(root)  # containment checks compare real paths, so a linked root must be resolved
         self.max_file_bytes = max_file_bytes
         self.max_total_bytes = max_total_bytes
         self.max_files = max_files

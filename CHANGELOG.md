@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows Keep
 
 ### Security
 
+* The safety check before a test run now blocks when it could not read any test file, and a repository reached through a link (common for temporary folders on macOS) is read like the real folder.
 * A requirement no longer gains credit because the agent's summary says something similar. A claim that points at missing code lends nothing.
 * Correct work tested with a plain `python -m unittest` command can now reach verified. notary collects per-test outcomes through its own reporter instead of needing `-v`, and a process that exits early no longer leaves a result to believe.
 * Objects that equal everything and code that reaches into the loaded test framework through `sys.modules` make a run untrusted.

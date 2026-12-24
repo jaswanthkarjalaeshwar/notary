@@ -393,6 +393,13 @@ def preflight(index, argvs, allow_suspicious: bool):
     for argv in argvs:
         _, files = test_files_in_scope(index, argv)
         closure = import_closure(index, files, depth=1000)
+        if not files:
+            exe = _exe_name(argv[0])
+            missing = {"path": ".", "line": 0, "kind": "no_test_file_read",
+                       "detail": "no test file was found or readable for this command, so nothing about it could be checked"}
+            # Seeing nothing is not the same as finding nothing: languages notary reads must show it some test code.
+            readable = _PYTHON.match(exe) or exe in ("pytest", "py.test", "node", "nodejs") or exe in NPX_LIKE
+            (blocking if readable else notices).append(missing)
         for rel in sorted(set(files) | closure):
             if rel in scanned:
                 continue
