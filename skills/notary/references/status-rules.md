@@ -77,7 +77,7 @@ Related test: a test that references the symbol and imports its module (directly
 | T2 | failed | Tests failed when executed here, or a usable supplied artifact itself reports failures. |
 | T3 | partially_verified | Passed with caveats (subset, skips, flaky), exit status only, or only a fresh and consistent supplied artifact reports a pass. |
 | T4 | untested | Nothing executed here and supplied artifacts are missing, stale, inconsistent or unrecognized. |
-| T5 | blocked | Execution was requested but blocked (isolation, preflight, refused command, missing executable, timeout, missing dependency, environment). |
+| T5 | blocked | Execution was requested but blocked (isolation, preflight, refused command, missing executable, timeout, missing dependency, environment), or the command stopped before any test. |
 
 A supplied artifact is usable only when its counts agree with its listed cases, every listed test exists in the repository, no test it reports as passed is skipped in source, it is not older than the last change to the relevant files, it does not reference a different commit than HEAD, and its timestamps are plausible. Freshness can only be "not detectably stale": file times and embedded timestamps are under the producer's control.
 

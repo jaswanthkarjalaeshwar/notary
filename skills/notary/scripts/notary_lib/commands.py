@@ -352,6 +352,11 @@ def _words(argv):
     return words, values, either, options
 
 
+def start_folders(argv):
+    """The words of a unittest command that can be the folder where it starts looking for tests."""
+    return [f for f in (safe_rel(w) for w in _words(argv)[0]) if f]
+
+
 def _as_path(index, word):
     """The file or folder of the repository that a word means, as a path or as a dotted name. "." is all of it."""
     if word.rstrip("/") in (".", ""):

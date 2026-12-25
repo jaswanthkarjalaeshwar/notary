@@ -54,6 +54,7 @@ Failure classes:
 * timeout, executable_missing: blocked.
 * other_code_tested: tests failed while the run used files other than the reviewed ones. Blocked, not failed.
 * test_not_found: the command names tests that do not exist.
+* not_started: the runner stopped before any test because of the command or a setting, for example an option it does not know or a start folder that is no package. Blocked, not failed. notary checks this against the command and the repository, because the code under test could print the same message.
 * assertion: a real test failure, including a failed import of the repository's own module. Failed.
 
 `--repeat N` (1 to 10) runs each command N times. A test that both passes and fails across runs is flaky; claims that depend on it are at most partially_verified.

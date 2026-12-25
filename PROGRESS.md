@@ -76,6 +76,7 @@ Found while fixing them, all with tests that fail on the published version befor
 | Options of a command brought in code or hid tests | `commands.py` | `tests/test_commands.py` |
 | Weak spots from before the change held honest projects back | only what acts on every test or can be used by the changed code counts | `tests/test_before_the_change.py` |
 | Tests with parameters, generated tests, shared classes, titles with values and plain `node --test` stayed below verified | results are matched by name, class and file; Node writes a results file | `tests/test_reported_names.py` |
+| A command that stops before any test (unknown option, start folder that is no package, missing script, a filter that picks nothing) counted as a failed test | failure class `not_started` (`dynamic.py`), and a run without tests says nothing about any test (`ledger.py`) | `tests/test_final_check.py` |
 | One file that notary cannot analyse ended the whole report | it is listed as not analysed; a run that loads it verifies nothing when the change touched it | `tests/test_what_ran.py`, `tests/test_real_code.py` |
 
 ## Deferred, with reasons
@@ -89,15 +90,15 @@ Found while fixing them, all with tests that fail on the published version befor
 
 On Windows 11, 2026-12-24, with the state of the last commit:
 
-* Python 3.14.4: 267 tests, 266 passed, 1 skipped, 0 failed.
-* Python 3.13.14 without pytest: 267 tests, 257 passed, 10 skipped, 0 failed.
+* Python 3.14.4: 270 tests, 269 passed, 1 skipped, 0 failed.
+* Python 3.13.14 without pytest: 270 tests, 260 passed, 10 skipped, 0 failed.
 * Both runs start every test in a process of its own. The whole suite in one process (`python -m unittest discover -s tests -t .`) runs on GitHub with every push.
 * `python evals/mutation/run_mutation.py`: 5 of 5 mutations detected.
 * The nine reproductions of S6 from the review and 22 other small repositories with right and wrong work: each decision as intended.
 * Real code: both analyzers read 6,889 Python and JavaScript files of the standard library and installed packages without a crash. In networkx (4,032 tests) six changed constants held back 10 tests of 24,192, all of them because the test takes the changed constant itself.
 * Largest project tried (sqlalchemy, 240,000 lines, one central file changed from the first line to the last): 18 s to read the project and 18 s to follow the change.
 * Large files: a repository in which a lock file of 18,000 lines, a table of 50,000 rows and generated settings all changed takes 14 s, and 100,000 lines of a lock file are compared in 1.3 s.
-* Tools: validate_skill valid, security_lint 0 problems, check_stdlib_only ok, scan_secrets clean, package_skill identical hashes on two builds, README style check clean.
+* Tools: validate_skill valid, security_lint 0 problems, check_stdlib_only ok, scan_secrets clean, package_skill identical hashes on two builds.
 
 ## Unexecuted tests
 

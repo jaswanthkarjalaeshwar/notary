@@ -17,6 +17,7 @@ tests.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -24,10 +25,10 @@ import tempfile
 
 from . import artifacts, proc, runfiles, testdata
 from . import provenance as prov
-from .commands import (NPM_LIKE, config_files, exe_name, is_full_suite, own_bytecode, parse_command, picks_by_name, reads_language, setup_files, takes_whole_files,
-                       test_files_in_scope)
+from .commands import (NPM_LIKE, config_files, exe_name, is_full_suite, own_bytecode, parse_command, picks_by_name, reads_language, setup_files, start_folders,
+                       takes_whole_files, test_files_in_scope)
 from .common import UsageError, stable_id
-from .fsguard import SKIP_DIRS
+from .fsguard import SKIP_DIRS, safe_rel
 from .sanitize import detect_instructions, sanitize
 
 _ENV_SIGNATURES = [
@@ -256,6 +257,61 @@ def missing_tests(argv, res, output, index, totals):
     gone = sorted(set(gone))
     count = (totals or {}).get("tests") or 0
     return gone if gone and count and count == (totals or {}).get("errors") == len(gone) else []
+
+
+# What a runner says when it stops before any test: runner, exit status, the message, what that means.
+_STOPS = (
+    ("unittest", 1, re.compile(r"^ImportError: Start directory is not importable: '([^'\n]+)'", re.M),
+     "unittest cannot start in %s, because there is no such folder or it has no __init__.py"),
+    ("pytest", 4, re.compile(r"\berror: unrecognized arguments: (--?[\w-]+)"), "pytest does not know the option %s here, so a plugin may be missing"),
+    ("node_test", 9, re.compile(r"\bbad option: (--?[\w-]+)"), "node does not know the option %s"),
+    ("node_test", 1, re.compile(r"^Could not find '([^'\n]+)'", re.M), "there is no test file %s"),
+    ("package_script", 1, re.compile(r"\bMissing script: \"?([\w:.-]+)"), "package.json has no script %s"),
+)
+_PYTEST_SETTINGS = ("pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
+
+
+def _script_names(text):
+    try:
+        scripts = json.loads(text or "{}").get("scripts")
+    except (ValueError, RecursionError, AttributeError):
+        return ()
+    return tuple(scripts) if isinstance(scripts, dict) else ()
+
+
+def stopped_early(argv, runner, res, output, totals, index, provenance):
+    """Why the runner stopped before any test, when the command or a setting is the reason and not the change. "" otherwise.
+
+    The command and the repository have to confirm it, because the code under test could print the same words. What the
+    base revision still had and the change took away is the fault of the change.
+    """
+    def never(rel):
+        return not index.fs.exists(rel) and not any(f == rel or f.startswith(rel + "/") for f in provenance.base_entries or ())
+
+    for name, status, pattern, meaning in _STOPS:
+        found = pattern.search(output) if (name, status) == (runner, res.returncode) and not totals else None
+        if not found:
+            continue
+        word, words = found.group(1).replace("\\\\", "/"), argv[1:]
+        if name == "unittest":
+            word = max((f for f in start_folders(argv) if ("/" + word).endswith("/" + f)), key=len, default="")
+            if index.fs.isdir(word):
+                confirmed = never(word + "/__init__.py")
+            else:
+                confirmed = bool(word) and never(word) and index.resolve_py(word) is None
+        elif name == "pytest":
+            confirmed = any(w.split("=")[0] == word for w in words) or any(
+                word in (index.fs.read_text(f) or "") for f in _PYTEST_SETTINGS if index.fs.exists(f))
+        elif name == "package_script":
+            confirmed = word not in _script_names(index.fs.read_text("package.json")) + _script_names(provenance.base_text("package.json"))
+        elif status == 9:
+            confirmed = any(w.split("=")[0] == word for w in words)
+        else:  # older versions of node print the whole path, newer ones all the names of the command
+            word = next((w for w in map(safe_rel, words) if w and never(w) and any(("/" + p).endswith("/" + w) for p in word.split(", "))), "")
+            confirmed = bool(word)
+        if confirmed:
+            return meaning % word[:120]
+    return ""
 
 
 def classify_failure(res, output, index, totals):
@@ -527,6 +583,9 @@ def run(index, raw_commands, opts, report, store, findings, repo_root, provenanc
                 absent = missing_tests(argv, res, output, index, totals)
                 if absent:
                     failure_class, failure_detail = "test_not_found", "the command names tests that do not exist: %s" % ", ".join(absent)[:200]
+                stopped = stopped_early(argv, runner, res, output, totals, index, provenance)
+                if stopped:
+                    failure_class, failure_detail = "not_started", stopped
                 scope, named = test_files_in_scope(index, argv)
                 matches = artifacts.cross_check(results, index, index.coverage_complete(), named) if results else []
                 case_outcomes = artifacts.outcomes_by_test(matches)
@@ -544,7 +603,7 @@ def run(index, raw_commands, opts, report, store, findings, repo_root, provenanc
                 trust = run_trust(index, provenance, files, tamper_items, modified, issues, structured_missing,
                                   setup, data, scope, used)
                 full_suite = is_full_suite(index, argv, scope)
-                targeted = [] if absent else [t["id"] for t in index.tests if scope and t["path"] in named
+                targeted = [] if absent or stopped else [t["id"] for t in index.tests if scope and t["path"] in named
                             and t["path"].rsplit("/", 1)[-1] != "conftest.py"]
                 run_id = stable_id("EXEC", " ".join(argv), rep)
                 safe_argv = [sanitize(a, 300)["text"] for a in argv]

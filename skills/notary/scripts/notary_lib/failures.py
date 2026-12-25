@@ -97,7 +97,7 @@ def report(index, origin, diff, runs, arts, entries, findings):
         run, totals, count = bad[0]
         kind, detail = run["failure_class"], run.get("failure_detail") or ""
         if kind in ENV_CLASSES:
-            if kind in ("test_not_found", "other_code_tested") or failing and not any(linked for _, linked in failing.values()):
+            if kind in ("test_not_found", "not_started", "other_code_tested") or failing and not any(linked for _, linked in failing.values()):
                 add("command_failed", "%s did not run cleanly: %s" % (shown, _clean(detail, 160)), "medium",
                     "the failure says nothing about the change", failing)
             else:

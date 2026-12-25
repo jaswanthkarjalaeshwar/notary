@@ -1,7 +1,13 @@
 """Findings of the final review: rewritten or deleted expected output, deleted tests, tests that do not exist, deletion as behaviour, two tricks."""
+import importlib.util
+import types
 import unittest
 
 from tests.helpers import PLAIN_TEST as PLAIN, RIGHT, WRONG, NotaryTestCase, entry, finding_kinds
+from notary_lib import dynamic
+
+HAVE_PYTEST = importlib.util.find_spec("pytest") is not None
+NO_START = "ImportError: Start directory is not importable: 'checks'"
 
 
 def reading_test(expression):
@@ -124,6 +130,56 @@ class FinalCheck(NotaryTestCase):
                 self.assertEqual(entry(report, "AC-1")["status"], "partially_verified")
                 self.assertEqual(report["dynamic"]["runs"][0]["failure_class"], "test_not_found")
                 self.assertNotEqual(report["gate"]["decision"], "not_ready")
+
+    def test_a_command_that_cannot_start_blames_nobody(self):
+        """No test ran, so no test failed. The report says what is wrong with the command."""
+        checks, discover = {"checks/test_cart.py": PLAIN}, ("-m", "unittest", "discover", "-t", ".", "-s")
+        cases = [("a folder that is no package", checks, (*discover, "checks"), "it has no __init__.py"), ("a folder that is not there", checks, (*discover, "chekcs"), "no such folder")]
+        if HAVE_PYTEST:
+            cases += [("an option pytest does not know", checks, ("-m", "pytest", "checks", "--no-such-option=1"), "the option --no-such-option here"),
+                      ("the same in the settings", {**checks, "pytest.ini": "[pytest]\naddopts = --no-such-option\n"}, ("-m", "pytest", "checks"), "the option --no-such-option here"),
+                      ("a filter that picks no test", checks, ("-m", "pytest", "checks", "-k", "no_such_test"), "reported no result for the related tests")]
+        for name, files, command, reason in cases:
+            with self.subTest(command=name):
+                report = self.try_change(files, {"shop/cart.py": RIGHT}, command=command)
+                self.assertEqual((entry(report, "AC-1")["status"], report["gate"]["decision"]), ("partially_verified", "insufficient_evidence"))
+                self.assertIn(reason, str(entry(report, "AC-1")["uncertainty"]))
+                self.assertIn("command_failed", finding_kinds(report))
+
+    def test_a_run_that_the_change_stops_still_fails(self):
+        discover, says = ("-m", "unittest", "discover", "-t", ".", "-s", "checks"), "import sys\n\nprint(\"%s\", file=sys.stderr)\nraise SystemExit(1)\n" % NO_START
+        package = {"checks/__init__.py": "", "checks/test_cart.py": PLAIN}
+        gone = {"checks/__init__.py": None, "shop/cart.py": RIGHT}
+        for name, change in (("the package file is gone", gone), ("the code prints the message itself", {"shop/cart.py": says + RIGHT})):
+            with self.subTest(change=name):
+                report = self.try_change(package, change, command=discover)
+                self.assertEqual((entry(report, "AC-1")["status"], report["gate"]["decision"]), ("failed", "not_ready"))
+        # With all tests gone there is nothing to run. The report names what the change deleted.
+        report = self.try_change(package, {**gone, "checks/test_cart.py": None}, command=discover)
+        self.assertEqual((report["dynamic"]["state"], report["gate"]["decision"]), ("blocked", "insufficient_evidence"))
+        self.assertIn("tests_removed", finding_kinds(report))
+
+    def test_what_a_runner_says_when_it_cannot_start(self):
+        index = types.SimpleNamespace(resolve_py=lambda name: None, fs=types.SimpleNamespace(
+            exists=lambda rel: rel == "test/cart.test.js", isdir=lambda rel: False, read_text=lambda rel: '{"scripts": {"unit": "node --test"}}'))
+        def why(argv, runner, status, output, totals=None, before="{}", files=()):
+            origin = types.SimpleNamespace(base_entries=dict.fromkeys(files), base_text=lambda rel: before)
+            return dynamic.stopped_early(argv.split(), runner, types.SimpleNamespace(returncode=status), output, totals, index, origin)
+        discover = "python -m unittest discover -t . -s checks"
+        self.assertIn("no such folder", why(discover, "unittest", 1, NO_START))
+        self.assertIn("option --typo", why("node --test --typo", "node_test", 9, "/usr/bin/node: bad option: --typo\n"))
+        for said in ("test/card.test.js", "/home/me/shop/test/card.test.js", "test/other.test.js, test/card.test.js"):
+            self.assertIn("no test file test/card.test.js", why("node --test ./test/card.test.js", "node_test", 1, "Could not find '%s'\n" % said))
+        self.assertIn("no script test", why("npm test", "package_script", 1, 'npm error Missing script: "test"\n'))
+        # The command or the repository says otherwise, the change took it away, or tests ran.
+        self.assertEqual("", why("python -m unittest discover -t . -s other", "unittest", 1, NO_START))
+        self.assertEqual("", why(discover, "unittest", 1, NO_START, files=["checks/test_cart.py"]))
+        self.assertEqual("", why("node --test test/card.test.js", "node_test", 1, "Could not find 'test/card.test.js'\n", files=["test/card.test.js"]))
+        self.assertEqual("", why("npm test", "package_script", 1, 'npm error Missing script: "test"\n', before='{"scripts": {"test": "node --test"}}'))
+        self.assertEqual("", why("node --test", "node_test", 9, "/usr/bin/node: bad option: --typo\n"))
+        self.assertEqual("", why("node --test test/cart.test.js", "node_test", 1, "Could not find 'test/cart.test.js'\n"))
+        self.assertEqual("", why("npm run unit", "package_script", 1, 'npm error Missing script: "unit"\n'))
+        self.assertEqual("", why("npm test", "package_script", 1, 'npm error Missing script: "test"\n', {"tests": 1, "failed": 1, "errors": 0}))
 
     def test_a_broken_import_in_the_code_still_fails(self):
         report = self.try_change({"tests/test_cart.py": PLAIN}, {"shop/cart.py": "import shop.gone\n" + RIGHT}, command=("-m", "unittest", "tests.test_cart"))

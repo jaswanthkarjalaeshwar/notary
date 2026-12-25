@@ -87,7 +87,7 @@ _DEPLOY_FILES = re.compile(r"(?:^|/)(?:Dockerfile|docker-compose\.ya?ml|vercel\.
                            r"render\.ya?ml|app\.ya?ml|Procfile|serverless\.ya?ml|k8s/|helm/|\.github/workflows/[^/]*deploy)", re.I)
 _DOC_WORDS = {"readme", "docs", "doc", "documentation", "document", "documented", "guide", "setup", "usage",
               "instructions", "section", "changelog", "step", "steps", "api"}
-ENV_CLASSES = ("missing_dependency", "environment", "timeout", "executable_missing", "test_not_found", "other_code_tested")
+ENV_CLASSES = ("missing_dependency", "environment", "timeout", "executable_missing", "test_not_found", "not_started", "other_code_tested")
 EMPTY_DIFF_NOTE = ("The diff is empty, so nothing is under review and no evidence can be independent of the change. "
                    "Check that the base names a commit from before the work.")
 IN_PROCESS_NOTE = ("The test ran in the same process as the code under review; notary found no known tampering, "
@@ -133,7 +133,9 @@ class LedgerBuilder:
             trust = run.get("trust") or {"independent": True, "reasons": []}
             outcomes = run.get("case_outcomes", {})
             entries = list(outcomes.items())
-            for test_id in run.get("targeted_test_ids", []):
+            totals = (run.get("results") or {}).get("totals")
+            ran_none = bool(totals) and not totals["tests"] and not totals["errors"] and run.get("exit_code") in (0, 5)
+            for test_id in [] if ran_none else run.get("targeted_test_ids", []):
                 if test_id in outcomes:
                     continue
                 if run.get("exit_code") == 0 and not run.get("timed_out"):
@@ -588,6 +590,8 @@ class LedgerBuilder:
             ctx["uncertainty"].append("Dynamic verification was not requested; no test was executed in this run.")
         elif state == "blocked":
             ctx["uncertainty"].append("Dynamic verification was blocked: %s." % "; ".join(self.dynamic.get("reasons", [])[:2]))
+        elif self.runs and all(r.get("failure_class") == "not_started" for r in self.runs):
+            ctx["uncertainty"].append("The command stopped before any test: %s." % self.runs[0]["failure_detail"])
         elif self.runs:
             unread = not any((r.get("results") or {}).get("totals") for r in self.runs)
             ctx["uncertainty"].append(
@@ -747,10 +751,11 @@ class LedgerBuilder:
             parsed = [r for r in runs if r.get("results") and r["results"].get("totals")]
             flaky_ids = {t for t, rec in self.test_outcomes.items() if rec.get("flaky")}
             hard_fail = False
-            env_classes = []
+            env_classes, stopped = [], ""
             for r in runs:
                 if r.get("failure_class") in ENV_CLASSES:
                     env_classes.append(r["failure_class"])
+                    stopped = stopped or (r["failure_detail"] if r["failure_class"] == "not_started" else "")
                     continue
                 totals = (r.get("results") or {}).get("totals")
                 if totals:
@@ -763,7 +768,8 @@ class LedgerBuilder:
                 ctx["uncertainty"].append("Tests failed when executed in this run.")
                 return "failed", "T2", "tests_failed"
             if env_classes:
-                ctx["uncertainty"].append("Tests could not run in this environment (%s)." % env_classes[0].replace("_", " "))
+                ctx["uncertainty"].append("The command stopped before any test: %s." % stopped if stopped else
+                                          "Tests could not run in this environment (%s)." % env_classes[0].replace("_", " "))
                 return "blocked", "T5", env_classes[0]
             if not parsed:
                 ctx["uncertainty"].append("Commands exited 0 but produced no parseable test results.")

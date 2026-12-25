@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format follows Keep
 * A pass does not count when the test decides with other code the change touched, such as a comparison helper, unless a criterion of the user names that code or the user vouches for it.
 * A value that the change set, such as a limit or a table, is not verified by a test that takes the value from the code. A criterion that names the value does not change that. The report asks the user to check it. This includes values that changed code alters after their definition, in a loop, under another name, in a function or from another file, and in Python the attributes of an object such as `SETTINGS = Settings(limit=48)`. Entries of a table that are what they were before the change still count.
 * A related test from before the change that a command leaves out keeps the item at partially_verified, and the report names it.
+* A command that stops before any test, for example because of an option the runner does not know, a start folder that is no package or a filter that picks nothing, no longer counts as a failed test. The report says what is wrong with the command. When the change took away what the command needs, the run still fails.
 * notary checks that a run used the reviewed files. Compiled files go to an empty folder of its own, and ignored modules, other copies of the code, settings above the repository and a commit that is not checked out are noticed.
 * The safety check before a test run now blocks when it could not read any test file, and a repository reached through a link (common for temporary folders on macOS) is read like the real folder.
 * A requirement no longer gains credit because the agent's summary says something similar. A claim that points at missing code lends nothing.
@@ -44,6 +45,7 @@ All notable changes to this project are documented here. The format follows Keep
 
 ### Added
 
+* README rewritten so that newcomers and technical readers both find their way. A test keeps its example equal to what the tool prints.
 * `extract`, `verify`, `scan-tests`, `scan-completion`, `gate`, `manifest`, `compare` and `capabilities` commands.
 * Claim and criterion extraction from bullets, numbered lists, checklists, Given/When/Then scenarios, RFC 2119 sentences and prose.
 * Verification ledger with deterministic status rules, evidence hierarchy and traceability.
