@@ -12,7 +12,8 @@ import re
 
 from . import jsscan, names, pyscan
 from .common import sha256_bytes, stable_id
-from .fsguard import RepoFS
+from .fsguard import SKIP_DIRS, RepoFS, is_secret_path
+from .provenance import is_harness
 
 PY_EXT = (".py", ".pyi")
 DOC_EXT = (".md", ".rst", ".txt", ".adoc", ".markdown")
@@ -58,6 +59,10 @@ def _strip_json_comments(text: str) -> str:
     return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
 
 
+def _stem(rel):
+    return re.sub(r"(?:/__init__)?\.pyi?$", "", rel)
+
+
 class RepoIndex:
     def __init__(self, fs: RepoFS):
         self.fs = fs
@@ -87,9 +92,13 @@ class RepoIndex:
         self.tracked_listing = False
         self.dependencies = set()
         self._mention_cache = {}
+        self.ignored = {}  # files git ignores: {path: (size, time)}
+        self.ignored_folders = []  # ignored folders with too many files to look into
+        self.hidden = []  # ignored files a run uses anyway; they are indexed like all others
+        self.shadowed = {}  # listed module: ignored file that Python loads in its place
 
     # -- building --------------------------------------------------------------
-    def build(self, listed=None, tracked=False):
+    def build(self, listed=None, tracked=False, ignored=()):
         fs = self.fs
         self.tracked_listing = bool(tracked)
         rels = fs.filter_listed(listed) if listed is not None else list(fs.walk())
@@ -98,7 +107,7 @@ class RepoIndex:
         for rel in self.files:
             lower = rel.lower()
             name = lower.rsplit("/", 1)[-1]
-            if lower.endswith(PY_EXT) or lower.endswith(jsscan.JS_EXTENSIONS):
+            if (lower.endswith(PY_EXT) or lower.endswith(jsscan.JS_EXTENSIONS)) and not _CONFIG_RE.match(name):
                 continue
             if lower.endswith(DOC_EXT):
                 self.docs.append(rel)
@@ -128,10 +137,90 @@ class RepoIndex:
                 self._add_python(rel)
             elif lower.endswith(jsscan.JS_EXTENSIONS) and not lower.endswith(".d.ts"):
                 self._add_js(rel)
+        if ignored:
+            self._add_ignored(ignored)
         self._entries()
         self._link()
         self._conftest_fixtures()
         return self
+
+    def _add_ignored(self, ignored):
+        """Take in files git ignores that a run uses anyway: settings beside the tests, and modules that indexed code imports."""
+        for rel in ignored:
+            names = [rel]
+            if rel.endswith("/"):
+                if rel.rstrip("/").rsplit("/", 1)[-1].lower() in SKIP_DIRS:
+                    continue
+                names = self.fs.below(rel.rstrip("/"), 2000)
+                if names is None:
+                    self.ignored_folders.append(rel)
+                    continue
+            for name in self.fs.filter_listed(names):
+                if not is_secret_path(name) and name not in self.file_set:
+                    self.ignored[name] = self.fs.stamp(name)
+        modules = {}
+        for rel in self.ignored:
+            match = re.match(r"(.+?)(?:/__init__)?(?:\.pyi?|\.pyc|\.(?:[^./]+\.)?(?:pyd|so))$", rel)
+            if match:
+                modules.setdefault(match.group(1), rel)
+        folders = {""}
+        for rel in [r for r, a in list(self.py.items()) + list(self.js.items()) if a.is_test]:
+            while "/" in rel:
+                rel = rel.rpartition("/")[0]
+                folders.add(rel)
+        found = [f for f in self.ignored if is_harness(f) and f.rpartition("/")[0] in folders]
+        queue = list(self.py) + list(self.js)
+        while queue or found:
+            for rel in found:
+                self.hidden.append(rel)
+                self.files.append(rel)
+                self.file_set.add(rel)
+                name = rel.rsplit("/", 1)[-1].lower()
+                if name in CONFIG_NAMES or _CONFIG_RE.match(name):
+                    self.configs[rel] = self.fs.read_text(rel) or ""
+                if rel.endswith(PY_EXT):
+                    self._add_python(rel)
+                elif rel.endswith(jsscan.JS_EXTENSIONS):
+                    self._add_js(rel)
+            queue += found
+            found = sorted({t for rel in queue for t in self._ignored_imports(rel, modules)} - self.file_set)
+            queue = []
+        self.files.sort()
+        self.hidden.sort()
+
+    def _ignored_imports(self, rel, modules):
+        """Ignored files that the imports of ``rel`` load, also when they take the place of a listed module."""
+        if rel in self.js:
+            for imp in self.js[rel].imports:
+                spec = imp["specifier"]
+                if str(spec).startswith(".") and not self.resolve_js(rel, spec):
+                    target = self._js_candidate(posixpath.normpath(posixpath.join(posixpath.dirname(rel), spec)), self.ignored)
+                    if target:
+                        yield target
+        folder, near = rel.rpartition("/")[0], ["", "src/", "lib/", "python/"]
+        while folder:
+            near.append(folder + "/")
+            folder = folder.rpartition("/")[0]
+        for imp in self.py[rel].imports if rel in self.py and modules else ():
+            if not imp["module"]:
+                continue
+            path = imp["module"].replace(".", "/")
+            listed = self.resolve_py(imp["module"], imp["name"]) or self._resolve_near(rel, imp["module"], imp["name"])
+            if listed and not listed.endswith("__init__.py") and modules.get(_stem(listed), listed) != listed:
+                self.shadowed[listed] = modules[_stem(listed)]  # a package folder or a compiled module comes first
+                yield self.shadowed[listed]
+            targets = [listed] if listed else []
+            for start in near:
+                for stem in ([start + path + "/" + imp["name"]] if imp["name"] else []) + ([] if listed else [start + path]):
+                    if stem in modules and not (listed and _stem(listed) == stem):
+                        targets.append(modules[stem])
+            for target in targets:
+                if target in self.ignored:
+                    yield target
+                while "/" in target:  # Python runs the packages around a module first
+                    target = target.rpartition("/")[0]
+                    if target + "/__init__.py" in self.ignored:
+                        yield target + "/__init__.py"
 
     def _conftest_fixtures(self):
         """Apply patches installed by conftest.py fixtures to the tests they cover."""
@@ -269,17 +358,18 @@ class RepoIndex:
             return None
         return self._js_candidate(base)
 
-    def _js_candidate(self, base):
+    def _js_candidate(self, base, files=None):
+        files = self.file_set if files is None else files
         while base.startswith("./"):
             base = base[2:]
-        if base in self.file_set and base.lower().endswith(jsscan.JS_EXTENSIONS):
+        if base in files and base.lower().endswith(jsscan.JS_EXTENSIONS):
             return base
         stem = re.sub(r"\.(?:js|jsx|mjs|cjs)$", "", base)
         for ext in _JS_RESOLVE_EXT:
-            if stem + ext in self.file_set:
+            if stem + ext in files:
                 return stem + ext
         for ext in _JS_RESOLVE_EXT:
-            if base + "/index" + ext in self.file_set:
+            if base + "/index" + ext in files:
                 return base + "/index" + ext
         return None
 
@@ -536,7 +626,7 @@ class RepoIndex:
                 continue
             other_names = self._names(other)
             if name in other_names or sym.get("qualname", "").split(".")[0] in other_names:
-                kind = "used_by_test" if self._is_test_file(other) else "imported_by"
+                kind = "used_by_test" if self.is_test_file(other) else "imported_by"
                 out.append({"kind": kind, "detail": other})
         if rel in self.entry_files:
             out.append({"kind": "entry_file", "detail": rel})
@@ -553,7 +643,7 @@ class RepoIndex:
         analysis = self.py.get(rel) or self.js.get(rel)
         return analysis.names_used if analysis is not None else set()
 
-    def _is_test_file(self, rel):
+    def is_test_file(self, rel):
         analysis = self.py.get(rel) or self.js.get(rel)
         return bool(analysis is not None and analysis.is_test)
 

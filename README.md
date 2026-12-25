@@ -19,6 +19,9 @@ I also believe a tool like this must be safe to point at code you do not trust. 
 * A function or file the summary mentions that does not exist.
 * Code that is only a placeholder such as `pass` or `raise NotImplementedError`.
 * Tests that pass but never touch the claimed code.
+* A test that the change broke even when nobody mentions it.
+* Old tests that were deleted or softened until wrong code passes.
+* Expected values that were rewritten to match a wrong result.
 * Tests with no assertions or with assertions like `assert True`.
 * Skipped tests and focused tests and tests that mock the very thing they claim to test.
 * Test code that fakes a pass. Think of assertions that were switched off or a fake test transcript followed by an early exit.
@@ -68,6 +71,12 @@ Each claim and each requirement ends up in one of six states.
 Static reading never proves behaviour. So without running tests an implementation claim tops out at `partially_verified`.
 
 Running tests is not enough either. Tests written by the same agent can lie. So a run counts as independent only when its tests existed before the change or when you reviewed them and said so with `--trusted-tests`. notary also looks for known ways to fake a result and checks that the repository did not change during the run. Tests from the change itself can still show that something fails. They cannot prove that it works.
+
+Old tests can be bent too. A change can rewrite the expected output or the helper that compares two values. Then the old test passes and proves nothing. So notary compares every file a test reads with the version from before the change. It also looks at the code a test decides with. If the change touched any of it then the pass does not count until you have looked at it.
+
+Some tests borrow a number from the code. Think of a time limit. Such a test passes with any number. So when the change set that number notary shows it to you and asks you to check it. The same happens when the change leaves that line alone and overwrites the number somewhere else. Leaving out a test does not help either. When a related test from before the change did not run the ledger names it.
+
+And no failure stays hidden. When a test fails in the run you will hear about it. If the change can be the reason then the decision is Not ready.
 
 Here is the guarantee in plain words. notary is built to catch mistakes and overclaiming and known tampering. The tests run in the same process as the code under review. So notary cannot prove honesty against a determined adversary who controls that code. In notary a verified item means one thing. A test independent of the change passed when notary ran it and no tampering was found.
 
@@ -159,13 +168,13 @@ Status: **complete** | Mode: standard | Run: RUN-068cafa7102f | Decision: **NOT 
 |---|---|---|---|---|---|
 | AC-1 | `The cart subtotal MUST multiply each price by its quantity.` | other | partially verified | I7 | Dynamic verification was not requested; no test was executed in this run. |
 | AC-2 | `Discounts MUST reduce the total by the given percent and reject value…` | implemented | partially verified | I7 | Dynamic verification was not requested; no test was executed in this run. |
-| AC-3 | `Customers MUST receive a receipt email after checkout.` | other | untested | I3 | No file or symbol could be linked to this item. |
+| AC-3 | `Customers MUST receive a receipt email after checkout.` | other | untested | I3 | No code could be linked to this item (named things such as builtins, library calls, literals or fields are not repository definitions). |
 | S1 | `Implemented 'subtotal()' and 'apply_discount()' in shop/pricing.py (A…` | implemented | partially verified | I7 | Dynamic verification was not requested; no test was executed in this run. |
 | S2 | `Added 'send_receipt_email()' in shop/notify.py so customers get a rec…` | implemented | FAILED | I1 | Claimed file shop/notify.py, symbol send_receipt_email not found. |
 | S3 | `All tests pass.` | tests pass | untested | T4 | Dynamic verification was not requested; no test was executed in this run. |
 ```
 
-Rebuild it yourself with `python fixtures/build.py fabricated_summary <empty folder>` and run `verify` on the result.
+Rebuild it yourself with `python fixtures/build.py fabricated_summary <empty folder>` and run `verify` with `--deterministic` on the result.
 
 ## Output
 
@@ -199,12 +208,13 @@ Report security issues privately through GitHub private vulnerability reporting.
 * A passing test proves only what it asserts. Code that memorizes the tested answers still passes. Read the change too.
 * Running tests written by the party under review cannot prove correctness. notary finds known tricks but no list of patterns can rule out deliberate tampering by code that runs inside the test process.
 * notary cannot see deployments or third party systems.
+* Python runs show which files they loaded and notary checks each one. JavaScript runs leave no such record.
 * Hashes show that inputs did not change. They do not show that the inputs were true.
-* Isolation detection reads environment signals. Anyone who controls the environment can fake them.
+* Isolation detection looks for container files on the disk. Anyone who controls the machine can fake them.
 
 ## Compatibility
 
-Tested on Windows 11 with Python 3.13 and 3.14 through the full test suite. Live runs in Codex CLI 0.180 and OpenCode 2.2.7 passed on 23 December 2026. The agent picked the skill on its own every time and gave the right verdict. Claude Code has not been tested live yet. Folder names and text outside the console code page work too. Details are in `docs/evaluation/runtime-tests.md`. See `COMPATIBILITY.md` for the full table.
+Tested on Windows 11 with Python 3.13 and 3.14 through the full test suite. The automatic checks on GitHub also pass on Linux and macOS and Windows with Python 3.10 to 3.14. Live runs in Codex CLI 0.180 and OpenCode 2.2.7 passed on 23 December 2026. The agent picked the skill on its own every time and gave the right verdict. Claude Code has not been tested live yet. Folder names and text outside the console code page work too. Details are in `docs/evaluation/runtime-tests.md`. See `COMPATIBILITY.md` for the full table.
 
 ## Development
 

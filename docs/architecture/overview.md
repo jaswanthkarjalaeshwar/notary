@@ -15,9 +15,13 @@ inputs (criteria, summary, plan, diff, test results, impact report, baseline)
                        symbols, tests, routes, imports, wiring, coverage
   -> diffparse.py      supplied diff (consistency checked) or hardened git diff
   -> scans.py          test integrity, CI configuration, false completion
+  -> provenance.py     tests and test settings compared with the base, oldtests.py for deleted and softened tests
   -> artifacts.py      supplied test results: parse, cross-check with the repository, freshness
   -> dynamic.py        only when authorized: isolation, preflight, argv execution, parsing, flakiness
+                       commands.py (accepted commands), testdata.py (files a test can read), runfiles.py (files a run loaded)
   -> ledger.py         linking, implementation location, related tests, status rules
+                       reliance.py (other changed code a test decides with), setvalues.py and later.py (values the change set)
+  -> failures.py       failures in the runs that no item mentions
   -> gate.py           advisory decision under a versioned policy
   -> report.py         envelope, Markdown
 ```

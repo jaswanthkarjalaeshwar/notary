@@ -29,6 +29,7 @@ CREDENTIAL_FILES = {
 }
 ENV_ALLOWED = {".env.example", ".env.sample", ".env.template"}
 _REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+_LFS_POINTER = re.compile(rb"\Aversion https://git-lfs\.github\.com/spec/v1\n(?:[^\n]*\n)*?oid sha256:([0-9a-f]{64})\nsize \d+\n")
 
 
 def _is_reparse(st) -> bool:
@@ -171,6 +172,40 @@ class RepoFS:
             for sub in reversed(subdirs):
                 stack.append(sub)
 
+    def below(self, folder: str, limit: int):
+        """Regular files under ``folder`` without links, caches and installed packages, or None when there are too many."""
+        out, stack = [], [folder]
+        while stack:
+            at = stack.pop()
+            try:
+                entries = list(os.scandir(os.path.join(self.root, *at.split("/"))))
+            except OSError:
+                continue
+            if any(e.name == "pyvenv.cfg" for e in entries):
+                continue  # a Python environment
+            for entry in entries:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or _is_reparse(st):
+                    continue
+                if stat.S_ISDIR(st.st_mode) and entry.name.lower() not in SKIP_DIRS and entry.name.lower() not in CREDENTIAL_DIRS:
+                    stack.append(at + "/" + entry.name)
+                elif stat.S_ISREG(st.st_mode):
+                    out.append(at + "/" + entry.name)
+            if len(out) + len(stack) > limit:
+                return None
+        return out
+
+    def stamp(self, rel: str):
+        """Size and modification time, to notice that a file was written."""
+        try:
+            st = os.lstat(os.path.join(self.root, *rel.split("/")))
+        except OSError:
+            return None
+        return st.st_size, st.st_mtime_ns
+
     def filter_listed(self, rels):
         """Filter a git-listed path list. Only unsafe paths and credential locations are dropped:
         tracked files are never skipped because of their directory name."""
@@ -262,7 +297,12 @@ class RepoFS:
             return False
         return stat.S_ISREG(lst.st_mode) and not stat.S_ISLNK(lst.st_mode) and not _is_reparse(lst)
 
-    def blob_hash(self, rel: str, hex_len: int, max_bytes: int = 1024 * 1024 * 1024):
+    def holds_lfs(self, rel: str, pointer) -> bool:
+        """Whether a file is the content that a git-lfs pointer in the repository stands for."""
+        match = _LFS_POINTER.match(pointer or b"")
+        return bool(match) and self.blob_hash(rel, 64, header=False)[0] == match.group(1).decode("ascii")
+
+    def blob_hash(self, rel: str, hex_len: int, max_bytes: int = 1024 * 1024 * 1024, header: bool = True):
         """git blob id of a file, streamed (no budget charge, nothing kept in memory). Returns (hex, reason)."""
         fd, lst, why = self._safe_open(rel)
         if fd is None:
@@ -272,7 +312,8 @@ class RepoFS:
             if size > max_bytes:
                 return None, "too_large_to_hash"
             digest = hashlib.sha256() if hex_len == 64 else hashlib.sha1()
-            digest.update(b"blob %d\x00" % size)
+            if header:
+                digest.update(b"blob %d\x00" % size)
             remaining = size
             while remaining > 0:
                 chunk = os.read(fd, min(1 << 20, remaining))

@@ -17,40 +17,19 @@ tests.
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
-import shlex
 import shutil
 import tempfile
 
-from . import artifacts, proc
+from . import artifacts, proc, runfiles, testdata
 from . import provenance as prov
+from .commands import (NPM_LIKE, config_files, exe_name, is_full_suite, own_bytecode, parse_command, picks_by_name, reads_language, setup_files, takes_whole_files,
+                       test_files_in_scope)
 from .common import UsageError, stable_id
-from .fsguard import SKIP_DIRS, safe_rel
+from .fsguard import SKIP_DIRS
 from .sanitize import detect_instructions, sanitize
 
-SHELLS = {"sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "cmd", "powershell", "pwsh", "busybox", "ash"}
-LAUNCHERS = {
-    "env", "nohup", "xargs", "timeout", "gtimeout", "nice", "ionice", "wsl", "conhost", "start", "sudo", "doas",
-    "runas", "su", "chroot", "strace", "ltrace", "time", "watch", "setsid", "stdbuf", "unbuffer", "script", "flock",
-    "chrt", "taskset", "caffeinate", "systemd-run", "firejail", "nsenter", "unshare", "explorer",
-}
-_META = re.compile(r"[;|&<>`$\n\r]")
-_PYTHON = re.compile(r"^(?:python|pythonw|py)(?:\d+(?:\.\d+)*t?)?$")
-PYTHON_MODULE_RUNNERS = {"pytest", "unittest", "nose2"}
-JS_RUNNERS = {"jest", "vitest", "mocha", "ava", "playwright"}
-NPM_LIKE = {"npm", "pnpm", "yarn"}
-NPX_LIKE = {"npx", "pnpx", "bunx"}
-OTHER_RUNNERS = {
-    ("go", "test"), ("cargo", "test"), ("dotnet", "test"), ("mvn", "test"), ("mvn", "verify"), ("gradle", "test"),
-    ("gradlew", "test"), ("rspec", None), ("pytest", None), ("py.test", None), ("jest", None), ("vitest", None),
-    ("mocha", None), ("ava", None),
-}
-_FILTER_FLAGS = {"-k", "-m", "--deselect", "--lf", "--last-failed", "--ignore", "--ignore-glob", "-t",
-                 "--testNamePattern", "--testPathPattern", "--testPathIgnorePatterns", "--grep", "-g",
-                 "--findRelatedTests", "--onlyChanged", "-o", "--only-failures", "--sw", "--stepwise", "--sw-skip",
-                 "--shard", "--changed"}
 _ENV_SIGNATURES = [
     re.compile(r"KeyError: '[A-Z][A-Z0-9_]{2,}'"),
     re.compile(r"\benviron(?:\.get)?\["),
@@ -116,275 +95,21 @@ def isolation_decision(accept_host: bool, environ=None, root="/"):
     return decision
 
 
-# -- command validation ------------------------------------------------------------------------
-def _exe_name(token):
-    name = os.path.basename(token.replace("\\", "/")).lower()
-    return re.sub(r"\.(?:exe|cmd|bat|com|ps1)$", "", name)
-
-
-def _path_outside(repo_root, value):
-    if not value or value.startswith("-") or "::" in value:
-        return False
-    looks_like_path = "/" in value or "\\" in value or value.startswith(".") or bool(
-        re.search(r"\.(?:py|[cm]?[jt]sx?|sh)$", value))
-    if not looks_like_path:
-        return False
-    if os.path.isabs(value) or re.match(r"^[A-Za-z]:[/\\]", value):
-        target = os.path.realpath(value)
-    else:
-        target = os.path.realpath(os.path.join(repo_root, value))
-    root = os.path.normcase(os.path.realpath(repo_root))
-    norm = os.path.normcase(target)
-    return not (norm == root or norm.startswith(root.rstrip("\\/") + os.sep))
-
-
-def _check_python(argv, allow_any):
-    i = 1
-    while i < len(argv):
-        arg = argv[i]
-        if arg == "-":
-            raise UsageError("--command may not read a script from standard input (python -)")
-        if arg.startswith("--"):
-            i += 1
-            continue
-        if arg.startswith("-") and len(arg) > 1:
-            flags = arg[1:]
-            for pos, ch in enumerate(flags):
-                if ch == "c":
-                    raise UsageError("--command may not run inline code (python -%s)" % flags,
-                                     "run a test runner instead, for example python -m pytest")
-                if ch == "m":
-                    module = flags[pos + 1:] or (argv[i + 1] if i + 1 < len(argv) else "")
-                    if module.split(".")[0] in PYTHON_MODULE_RUNNERS:
-                        return module.split(".")[0]
-                    if allow_any:
-                        return "python_module"
-                    raise UsageError("--command runs python -m %s, which is not a known test runner" % module[:40],
-                                     "use python -m pytest or python -m unittest, or pass --allow-any-command")
-                if ch in "WXQ":
-                    if pos + 1 == len(flags):
-                        i += 1
-                    break
-            i += 1
-            continue
-        if allow_any:
-            return "python_script"
-        raise UsageError("--command runs the script %s, which is not a known test runner" % arg[:60],
-                         "use python -m pytest or python -m unittest, or pass --allow-any-command")
-    raise UsageError("--command starts python without a test runner")
-
-
-_PYTEST_VALUE_SHORT = set("kmpcoWrn")
-
-
-def _pytest_options(args):
-    """(option, value) pairs for pytest's -p, -o/--override-ini and -c/--config-file, short clusters included."""
-    out = []
-    longs = {"--override-ini": "o", "--config-file": "c"}
-    i = 0
-    while i < len(args):
-        arg = args[i]
-        nxt = args[i + 1] if i + 1 < len(args) else ""
-        if arg in longs:
-            out.append((longs[arg], nxt))
-            i += 2
-            continue
-        long_hit = next((k for k in longs if arg.startswith(k + "=")), None)
-        if long_hit:
-            out.append((longs[long_hit], arg[len(long_hit) + 1:]))
-        elif arg.startswith("-") and not arg.startswith("--") and len(arg) > 1:
-            for pos, ch in enumerate(arg[1:], start=1):
-                if ch in _PYTEST_VALUE_SHORT:
-                    rest = arg[pos + 1:]
-                    if ch in "poc":
-                        out.append((ch, rest.lstrip("=") if rest else nxt))
-                    if not rest:
-                        i += 1
-                    break
-        i += 1
-    return out
-
-
-def _check_pytest(argv, allow_any):
-    for option, value in _pytest_options(runner_args(argv)):
-        if option == "p" and not value.startswith("no:") and not allow_any:
-            raise UsageError("--command loads the pytest plugin %r, which runs code before any test" % value[:60],
-                             "remove -p (plugins disabled with -p no:NAME are fine), or pass --allow-any-command "
-                             "after reviewing the plugin")
-        if option == "o":
-            key, _, setting = value.partition("=")
-            if key.strip() in ("addopts", "required_plugins") or re.search(r"(?:^|\s)-p", setting):
-                if not allow_any:
-                    raise UsageError("--command overrides the pytest option %s, which can load plugins" % key.strip()[:40],
-                                     "put test options on the command line instead")
-
-
-def config_files(argv):
-    """Runner configuration files named on the command line; they are harness files for the trust check."""
-    exe = _exe_name(argv[0])
-    args = runner_args(argv)
-    found = []
-    if _PYTHON.match(exe) or exe in ("pytest", "py.test"):
-        found = [v for o, v in _pytest_options(args) if o == "c" and v]
-    else:
-        for i, arg in enumerate(args):
-            if arg in ("--config", "-c") and i + 1 < len(args):
-                found.append(args[i + 1])
-            elif arg.startswith("--config="):
-                found.append(arg.split("=", 1)[1])
-    return [rel for rel in (safe_rel(f) for f in found) if rel]
-
-
-def parse_command(raw: str, allow_any: bool = False, repo_root: str = "."):
-    """Parse one --command value into (argv, runner). Raises UsageError with remediation."""
-    if not isinstance(raw, str) or not raw.strip():
-        raise UsageError("empty --command value")
-    if len(raw) > 8192:
-        raise UsageError("--command value is too long")
-    try:
-        argv = shlex.split(raw, posix=True)
-    except ValueError as exc:
-        raise UsageError("cannot parse --command %r: %s" % (raw[:80], exc),
-                         "balance the quotes; backslashes are escape characters, so use forward slashes in paths")
-    if not argv:
-        raise UsageError("empty --command value")
-    if len(argv) > 128 or any(len(a) > 4096 for a in argv):
-        raise UsageError("--command has too many or too long arguments")
-    if argv[0].startswith("-"):
-        raise UsageError("--command must start with a program, not an option (%s)" % argv[0][:40])
-    bad = [a for a in argv if _META.search(a)]
-    if bad:
-        raise UsageError("--command contains a shell metacharacter in %r; commands run without a shell" % bad[0][:40],
-                         "pass each command separately with its own --command and avoid ; | & < > ` $")
-    exe = _exe_name(argv[0])
-    if exe in SHELLS:
-        raise UsageError("--command may not start a shell (%s)" % exe,
-                         "run the test runner directly, for example --command \"python -m pytest tests\"")
-    if exe in LAUNCHERS:
-        raise UsageError("--command may not use the launcher %s" % exe, "run the test runner directly")
-    for value in argv[1:]:
-        candidate = value.split("=", 1)[1] if value.startswith("-") and "=" in value else value
-        if _path_outside(repo_root, candidate):
-            raise UsageError("--command refers to a path outside the repository: %s" % candidate[:80])
-    runner = None
-    if _PYTHON.match(exe):
-        runner = _check_python(argv, allow_any)
-    elif exe in ("node", "nodejs"):
-        for arg in argv[1:]:
-            if arg in ("--eval", "--print") or arg.startswith(("--eval=", "--print=")) or (
-                    re.match(r"^-[a-zA-Z]+$", arg) and re.search(r"[ep]", arg[1:])):
-                raise UsageError("--command may not run inline code (node %s)" % arg[:20])
-        runner = "node_test" if "--test" in argv[1:] else None
-    elif exe in NPX_LIKE:
-        if any(a in ("-c", "--call") or a.startswith("--call=") for a in argv[1:]):
-            raise UsageError("--command may not pass a command string to %s" % exe)
-        rest = [a for a in argv[1:] if not a.startswith("-")]
-        runner = rest[0] if rest and _exe_name(rest[0]) in JS_RUNNERS else None
-    elif exe in NPM_LIKE:
-        sub = argv[1] if len(argv) > 1 else ""
-        script = argv[2] if len(argv) > 2 else ""
-        if sub in ("test", "t", "tst") or (sub in ("run", "run-script") and script.startswith("test")):
-            runner = "package_script"
-        elif exe == "yarn" and sub in JS_RUNNERS:
-            runner = sub
-        elif exe == "pnpm" and sub == "exec" and script in JS_RUNNERS:
-            runner = script
-    elif exe in ("deno", "bun"):
-        if len(argv) > 1 and argv[1] in ("eval", "-e", "--eval"):
-            raise UsageError("--command may not run inline code (%s %s)" % (exe, argv[1]))
-        runner = exe + "_test" if len(argv) > 1 and argv[1] == "test" else None
-    else:
-        sub = argv[1] if len(argv) > 1 else None
-        if (exe, sub) in OTHER_RUNNERS or (exe, None) in OTHER_RUNNERS:
-            runner = exe
-    if runner in ("pytest", "py.test") or exe in ("pytest", "py.test"):
-        _check_pytest(argv, allow_any)
-    if runner is None:
-        if not allow_any:
-            raise UsageError("--command %r is not a known test runner" % exe,
-                             "use pytest, python -m unittest, jest, vitest, npm test, node --test, go test or "
-                             "cargo test, or pass --allow-any-command after reviewing the command")
-        runner = "unrecognized"
-    return argv, runner
-
-
 # -- scope, preflight and results ------------------------------------------------------------------
-def _scope_paths(index, argv):
-    paths = []
-    for tok in argv[1:]:
-        if tok.startswith("-"):
-            continue
-        cand = tok.split("::")[0]
-        rel = safe_rel(cand)
-        if rel and (rel in index.file_set or index.fs.isdir(rel)):
-            paths.append(rel)
-            continue
-        if re.match(r"^[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*)+$", tok):
-            parts = tok.split(".")
-            for n in range(len(parts), 0, -1):
-                base = "/".join(parts[:n])
-                if base + ".py" in index.file_set:
-                    paths.append(base + ".py")
-                    break
-                if index.fs.isdir(base):
-                    paths.append(base)
-                    break
-    return sorted(set(paths))
+def _packages(index, rel):
+    """The __init__ files of the packages around a Python module; Python runs them before the module."""
+    folders = rel.split("/")[:-1] if rel.endswith(".py") else []
+    inits = ["/".join(folders[:n]) + "/__init__.py" for n in range(1, len(folders) + 1)]
+    return [f for f in inits if f in index.file_set]
 
 
-def test_files_in_scope(index, argv):
-    scope = _scope_paths(index, argv)
-    files = []
-    for rel, analysis in list(index.py.items()) + list(index.js.items()):
-        if not analysis.is_test:
-            continue
-        name = rel.rsplit("/", 1)[-1]
-        if name == "conftest.py" or not scope or any(rel == p or rel.startswith(p.rstrip("/") + "/") for p in scope):
-            files.append(rel)
-    return scope, sorted(set(files))
-
-
-def import_closure(index, files, depth=2):
-    seen = set(files)
-    frontier = set(files)
-    for _ in range(depth):
-        nxt = set()
-        for rel in frontier:
-            nxt |= set(index.imports_of.get(rel, ())) - seen
-        seen |= nxt
-        frontier = nxt
+def import_closure(index, files):
+    """Everything that is loaded with the files: what they import, directly or not, and the packages around it."""
+    seen, frontier = set(files), set(files)
+    while frontier:
+        frontier = {f for rel in frontier for f in [*index.imports_of.get(rel, ()), *_packages(index, rel)]} - seen
+        seen |= frontier
     return seen - set(files)
-
-
-def runner_args(argv):
-    """Arguments that belong to the test runner (after ``python -m pytest`` or ``npx jest``)."""
-    exe = _exe_name(argv[0])
-    if _PYTHON.match(exe):
-        for i, arg in enumerate(argv[1:], start=1):
-            if arg.startswith("-") and not arg.startswith("--") and arg.endswith("m"):
-                return argv[i + 2:]
-            if arg.startswith("-") and not arg.startswith("--") and "m" in arg[1:]:
-                return argv[i + 1:]
-        return argv[1:]
-    if exe in NPX_LIKE or (exe in NPM_LIKE and len(argv) > 1 and argv[1] in ("exec",)):
-        for i, arg in enumerate(argv[1:], start=1):
-            if _exe_name(arg) in JS_RUNNERS:
-                return argv[i + 1:]
-    return argv[1:]
-
-
-def is_full_suite(index, argv, scope):
-    for tok in runner_args(argv):
-        if "::" in tok:
-            return False
-        if tok.split("=", 1)[0] in _FILTER_FLAGS:
-            return False
-    if "discover" in argv and "-p" in argv:
-        return False
-    if scope:
-        test_files = [rel for rel, a in list(index.py.items()) + list(index.js.items()) if a.is_test and a.tests]
-        return all(any(rel == p or rel.startswith(p.rstrip("/") + "/") for p in scope) for rel in test_files)
-    return True
 
 
 def preflight(index, argvs, allow_suspicious: bool):
@@ -392,14 +117,13 @@ def preflight(index, argvs, allow_suspicious: bool):
     blocking, notices, scanned = [], [], set()
     for argv in argvs:
         _, files = test_files_in_scope(index, argv)
-        closure = import_closure(index, files, depth=1000)
+        setup = setup_files(index, argv)
+        closure = import_closure(index, setup | set(files)) | setup
         if not files:
-            exe = _exe_name(argv[0])
             missing = {"path": ".", "line": 0, "kind": "no_test_file_read",
                        "detail": "no test file was found or readable for this command, so nothing about it could be checked"}
             # Seeing nothing is not the same as finding nothing: languages notary reads must show it some test code.
-            readable = _PYTHON.match(exe) or exe in ("pytest", "py.test", "node", "nodejs") or exe in NPX_LIKE
-            (blocking if readable else notices).append(missing)
+            (blocking if reads_language(argv) else notices).append(missing)
         for rel in sorted(set(files) | closure):
             if rel in scanned:
                 continue
@@ -415,7 +139,7 @@ def preflight(index, argvs, allow_suspicious: bool):
             for item in analysis.suspicious:
                 entry = {"path": rel, "line": item["line"], "kind": item["kind"], "detail": item["detail"] + via}
                 (blocking if item.get("blocking", True) else notices).append(entry)
-        if _exe_name(argv[0]) in NPM_LIKE:
+        if exe_name(argv[0]) in NPM_LIKE:
             scripts = (index.package_json or {}).get("scripts") if isinstance(index.package_json, dict) else None
             if isinstance(scripts, dict):
                 for name in ("pretest", "test", "posttest"):
@@ -431,9 +155,8 @@ def preflight(index, argvs, allow_suspicious: bool):
 
 
 def snapshot(root):
-    """Hash of (path, size, mtime) for files under root, used to detect modification."""
-    digest = hashlib.sha256()
-    count = 0
+    """{path: (size, time)} for files under root, used to detect modification."""
+    out = {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d.lower() not in SKIP_DIRS)
         for name in sorted(filenames):
@@ -442,12 +165,20 @@ def snapshot(root):
                 st = os.lstat(path)
             except OSError:
                 continue
-            rel = os.path.relpath(path, root).replace("\\", "/")
-            digest.update(("%s\x00%d\x00%d\n" % (rel, st.st_size, st.st_mtime_ns)).encode("utf-8", "replace"))
-            count += 1
-            if count > 200000:
-                break
-    return digest.hexdigest()
+            out[os.path.relpath(path, root).replace("\\", "/")] = (st.st_size, st.st_mtime_ns)
+            if len(out) > 200000:
+                return out
+    return out
+
+
+def changed_by_run(before, after, index, provenance):
+    """Files a run created, changed or deleted, without the output files git ignores.
+
+    Ignored files still count when the run could have used them: code, settings, anything in the index, and snapshots.
+    """
+    changed = {f for f in before.keys() | after.keys() if before.get(f) != after.get(f)}
+    ignored = provenance.git.ignores(changed) if changed and provenance.git is not None else set()
+    return sorted(f for f in changed if f not in ignored or f in index.file_set or prov.is_harness(f) or testdata.is_code_or_snapshot(f))
 
 
 UNITTEST_REPORT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "unittest_report.py")
@@ -472,12 +203,25 @@ def _inject_results(argv, runner, results_dir, tag):
             path = os.path.join(results_dir, "unittest-%s.xml" % tag)
             return argv[:at] + [UNITTEST_REPORT, path] + argv[at + 2:], "junit", path
         return argv + ([] if "-v" in argv or "--verbose" in argv else ["-v"]), None, None
+    if runner == "node_test" and not any(a.startswith("--test-reporter") for a in argv):
+        path, at = os.path.join(results_dir, "node-%s.xml" % tag), argv.index("--test") + 1
+        return argv[:at] + ["--test-reporter=spec", "--test-reporter-destination=stdout", "--test-reporter=junit",
+                            "--test-reporter-destination=" + path] + argv[at:], "junit", path
     if runner == "go" and "-v" not in argv:
         return argv[:2] + ["-v"] + argv[2:], None, None
     return list(argv), None, None
 
 
-def _read_structured(kind, path):
+_NO_REPORTER = re.compile(r"bad option: --test-reporter|Cannot find (?:package|module) '(?:junit|spec)'")
+
+
+def _reporter_unknown(runner, kind, res):
+    """Node before 20.10 has no JUnit reporter and before 18.15 no reporters at all. It stops before any test then."""
+    return runner == "node_test" and bool(kind) and res.returncode in (1, 7, 9) and not (res.stdout or b"").strip() \
+        and bool(_NO_REPORTER.search((res.stderr or b"").decode("utf-8", "replace")))
+
+
+def _read_structured(kind, path, root):
     try:
         with open(path, "rb") as handle:
             data = handle.read(20_000_001)
@@ -489,7 +233,29 @@ def _read_structured(kind, path):
     parsed = artifacts.parse_junit(text) if kind == "junit" else artifacts.parse_jest(text)
     if parsed["format"] in ("unknown", "rejected") or parsed.get("totals") is None:
         return None
+    start = os.path.normcase(os.path.realpath(root)).rstrip("\\/") + os.sep
+    for case in parsed["cases"]:
+        if os.path.isabs(case.get("file") or "") and os.path.normcase(os.path.realpath(case["file"])).startswith(start):
+            case["file"] = os.path.relpath(os.path.realpath(case["file"]), os.path.realpath(root)).replace("\\", "/")
     return parsed
+
+
+_NO_MODULE = re.compile(r"No module named '([\w.]+)'")
+_NO_ATTRIBUTE = re.compile(r"module '([\w.]+)' has no attribute '(\w+)'")
+
+
+def missing_tests(argv, res, output, index, totals):
+    """Names in the command that match no test in the repository, when that is the only thing that went wrong."""
+    if res.returncode == 0 or res.timed_out or res.error:
+        return []
+    if "file or directory not found:" in output and res.returncode == 4:
+        return re.findall(r"file or directory not found: (\S+)", output)[:5]
+    named = [a for a in argv[1:] if re.match(r"^[A-Za-z_][\w.]*$", a) and "." in a]
+    gone = [m for m in _NO_MODULE.findall(output) if index.resolve_py(m) is None and any(a == m or a.startswith(m + ".") for a in named)]
+    gone += ["%s.%s" % pair for pair in _NO_ATTRIBUTE.findall(output) if any(a == "%s.%s" % pair or a.startswith("%s.%s." % pair) for a in named)]
+    gone = sorted(set(gone))
+    count = (totals or {}).get("tests") or 0
+    return gone if gone and count and count == (totals or {}).get("errors") == len(gone) else []
 
 
 def classify_failure(res, output, index, totals):
@@ -521,41 +287,76 @@ def classify_failure(res, output, index, totals):
     return "unknown", "non-zero exit status %s" % res.returncode
 
 
-def _consistency(results, stdout_results, matches):
-    issues = []
+def _consistency(results, stdout_results):
+    """Contradictions in what a run reported. Names and counts alone say little here: parameters, subtests, examples in
+    documentation and generated tests are counted and named differently from tool to tool."""
     if results is None:
-        return issues
-    for issue in results.get("issues", []):
-        if issue["kind"] in ("count_mismatch", "status_mismatch", "invalid_count", "unknown_tests", "contradicts_source"):
-            issues.append(issue["detail"])
+        return []
+    issues = [i["detail"] for i in results.get("issues", []) if i["kind"] in ("status_mismatch", "invalid_count", "contradicts_source")]
     if stdout_results is not None and stdout_results is not results:
         a, b = results.get("totals") or {}, stdout_results.get("totals") or {}
-        if a and b and (a.get("tests"), a.get("failed")) != (b.get("tests"), b.get("failed")):
-            issues.append("the structured results and the console output report different counts")
-    seen = {}
-    for case, test in matches:
-        if test is None:
-            continue
-        previous = seen.get(test["id"])
-        if previous is not None and previous != case["outcome"]:
-            issues.append("test %s is reported twice with different outcomes" % test["qualname"][:80])
-        seen[test["id"]] = case["outcome"]
+        if a and b and bool(a.get("failed") or a.get("errors")) != bool(b.get("failed") or b.get("errors")):
+            issues.append("the structured results and the console output disagree on whether tests failed")
     return issues
 
 
 def _is_support(index, rel):
-    """Test code the tests can reach: files in test folders, conftest files and modules with assertion helpers."""
-    analysis = index.py.get(rel) or index.js.get(rel)
-    if analysis is None:
-        return False
-    return analysis.is_test or rel.endswith("conftest.py") or bool(getattr(analysis, "assertion_functions", None))
+    """Test code: files in test folders and conftest files. How tests rely on other code is judged in reliance.py."""
+    return index.is_test_file(rel) or rel.endswith("conftest.py") and rel in index.py
 
 
-def run_trust(index, provenance, files, tamper_items, modified, issues, structured_missing, configs=()):
-    harness = sorted(set(f for f in index.files if prov.is_harness(f)) | set(configs))
-    closure = import_closure(index, files, depth=1000)
+def changed_data(index, provenance, reads, files, setup=()):
+    """For each test file, the files it can read that the change touched: {test: {"changed": [...], "vouched": [...]}}."""
+    out = {}
+    for test in files:
+        around = {test, *setup} | {f for f in files if f.endswith("conftest.py") and test.startswith(f[:-len("conftest.py")])}
+        found = reads.read_by(test, {f for f in around | import_closure(index, around) if f != test and _is_support(index, f)})
+        if found:
+            out[test] = {"changed": [f for f in found if not provenance.vouched(f)],
+                         "vouched": [f for f in found if provenance.vouched(f)]}
+    return out
+
+
+def used_files(index, provenance, runner, argv, root, seen, files, data, scope):
+    """How the files this run used differ from the files under review: {reason: [paths]}."""
+    known, unknown = runfiles.in_repository(seen, index, root)
+    closure = import_closure(index, files) | set(files) | known
+    blind = ["%s line %d hides which files are loaded" % (f, index.py[f].record_off[0]) for f in sorted(closure)
+             if f in index.py and index.py[f].record_off and provenance.agent_controlled(f)
+             and not runfiles.RECORD_OFF.search(provenance.base_text(f))]
+    # Old files that notary cannot read are the project's own business; changed ones could hold anything.
+    unread = ["%s, which could not be analysed" % f for f in sorted(closure)
+              if getattr(index.py.get(f) or index.js.get(f), "parse_error", None) and provenance.agent_controlled(f)]
+    out = {"unchecked_code_loaded": unknown + blind + unread,
+           "installed_copy_tested": runfiles.other_copies(seen, index, root, [f for f in closure if not index.py.get(f) or not index.py[f].is_test]),
+           "ignored_module_loaded": sorted("%s in place of %s" % (index.shadowed[f], f) for f in closure if f in index.shadowed),
+           "not_the_reviewed_commit": provenance.off_head(closure | {f for f in index.files if prov.is_harness(f)}
+                                                          | {f for d in data.values() for f in d["changed"] + d["vouched"]})}
+    if runner == "pytest" and not config_files(argv):
+        above = [p for p in runfiles.settings_above(root, scope, seen) if not (provenance.git and provenance.git.same_above(provenance.base, p))]
+        out["settings_outside_repository"] = [os.path.relpath(p, root).replace("\\", "/") for p in above]
+    runfiles.forget(seen, index, root)
+    return {reason: paths for reason, paths in out.items() if paths}
+
+
+_USED = {
+    "unchecked_code_loaded": "the run loaded files notary did not check (%s)",
+    "installed_copy_tested": "the tests loaded another copy that differs from the file in the repository (%s)",
+    "ignored_module_loaded": "Python loads a file that git ignores (%s)",
+    "not_the_reviewed_commit": "files on disk are not what the commit under review holds (%s)",
+    "settings_outside_repository": "pytest used settings from above the repository (%s)",
+}
+# With these the run says nothing about the code under review, not even when it fails.
+OTHER_CODE = ("installed_copy_tested", "ignored_module_loaded", "not_the_reviewed_commit")
+
+
+def run_trust(index, provenance, files, tamper_items, modified, issues, structured_missing, configs=(), data=None, scope=(), used=None):
+    harness = sorted(set(f for f in index.files if prov.is_harness(f)) | set(configs) | set(provenance.removed_harness()))
+    closure = import_closure(index, {*files, *configs})
     support = sorted(f for f in closure if _is_support(index, f))
-    relevant = sorted(set(files) | set(harness) | set(support))
+    deleted = [r["path"] for r in provenance.removed_tests
+               if not scope or any(r["path"].startswith(p.rstrip("/") + "/") for p in scope)]
+    relevant = sorted(set(files) | set(harness) | set(support) | set(deleted))
     agent = [f for f in relevant if provenance.agent_controlled(f)]
     unknown = []
     for rel in sorted(set(files) | set(support)):
@@ -591,19 +392,29 @@ def run_trust(index, provenance, files, tamper_items, modified, issues, structur
         reasons.append("structured_results_missing")
     if unknown:
         reasons.append("reachability_unknown")
+    reasons += sorted(used or {})
     vouched = [f for f in relevant if provenance.vouched_changed(f)]
     return {"independent": not reasons, "reasons": reasons,
             "agent_controlled_files": [{"path": f, "status": provenance.status(f)} for f in agent][:20],
             "vouched_changed_files": vouched[:50],
-            "support_files": support[:50], "reachability_unknown": unknown[:10],
+            "support_files": support[:50],
+            "changed_data": [{"test": t, "files": [{"path": f, "status": provenance.base_status(f)} for f in d["changed"]][:20]}
+                             for t, d in sorted((data or {}).items()) if d["changed"]][:50],
+            "used_files": {k: v[:20] for k, v in (used or {}).items()}, "reachability_unknown": unknown[:10],
             "tamper": tamper[:20], "consistency_issues": issues[:10]}
+
+
+def describe_data(data, status):
+    """Why a pass of a test that reads changed files does not verify anything."""
+    return "the test can read files that the change under review touched: %s" % ", ".join(
+        "%s (%s)" % (f, status(f).replace("_", " ")) for f in data[:3])
 
 
 def describe_untrusted(trust):
     parts = []
     if "agent_controlled_tests" in trust["reasons"]:
         files = ", ".join("%s (%s)" % (f["path"], f["status"].replace("_", " ")) for f in trust["agent_controlled_files"][:3])
-        parts.append("tests or test harness written or changed by the change under review: %s" % files)
+        parts.append("tests or test harness written, changed or deleted by the change under review: %s" % files)
     if "harness_tamper" in trust["reasons"] or "harness_tamper_in_repository" in trust["reasons"]:
         parts.append("code that can fake test results is in the repository (%s)" % ", ".join(
             "%s line %d" % (t["path"], t["line"]) for t in trust["tamper"][:3]))
@@ -616,6 +427,7 @@ def describe_untrusted(trust):
     if "reachability_unknown" in trust["reasons"]:
         parts.append("notary could not determine every file the tests can reach (%s)" % "; ".join(
             trust.get("reachability_unknown", [])[:2]))
+    parts += [_USED[reason] % ", ".join(paths[:3]) for reason, paths in sorted((trust.get("used_files") or {}).items())]
     return "; ".join(parts)
 
 
@@ -675,7 +487,7 @@ def run(index, raw_commands, opts, report, store, findings, repo_root, provenanc
                               "import; review them, then pass --allow-suspicious-tests to run anyway" % len(pre["blocking"]))
         return dyn, runs
     env = proc.minimal_env({
-        "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "NO_COLOR": "1",
+        "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", "NO_COLOR": "1",
         "FORCE_COLOR": "0", "PYTEST_ADDOPTS": "-p no:cacheprovider",
     }, passthrough=opts.pass_env or ())
     for argv, _ in unique:
@@ -687,32 +499,52 @@ def run(index, raw_commands, opts, report, store, findings, repo_root, provenanc
     repeat = max(1, min(int(opts.repeat or 1), 10))
     executed_any = False
     results_dir = tempfile.mkdtemp(prefix="notary-results-")
+    compiled = env["PYTHONPYCACHEPREFIX"] = tempfile.mkdtemp(prefix="notary-pyc-")  # see runfiles
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    reads, data_for = testdata.TestData(index, provenance), {}
     try:
         for rep in range(repeat):
             for number, (argv, runner) in enumerate(unique):
                 argv_exec, kind, path = _inject_results(argv, runner, results_dir, "%d-%d" % (rep, number))
+                argv_exec = own_bytecode(argv_exec, compiled)
                 before = snapshot(repo_root)
-                res = proc.run(argv_exec, cwd=repo_root, env=env, timeout=float(opts.exec_timeout),
-                               max_stdout=2_000_000, max_stderr=1_000_000)
-                modified = snapshot(repo_root) != before
+                limits = {"timeout": float(opts.exec_timeout), "max_stdout": 2_000_000, "max_stderr": 1_000_000}
+                res = proc.run(argv_exec, cwd=repo_root, env=env, **limits)
+                if _reporter_unknown(runner, kind, res):
+                    argv_exec, kind, path = list(argv), None, None  # as the user wrote it; these versions print TAP
+                    res = proc.run(argv_exec, cwd=repo_root, env=env, **limits)
+                modified = changed_by_run(before, snapshot(repo_root), index, provenance)
                 output = (res.stdout or b"").decode("utf-8", "replace") + "\n" + (res.stderr or b"").decode("utf-8", "replace")
                 stdout_results = artifacts.parse(output) if output.strip() else None
                 if stdout_results is not None and stdout_results["format"] in ("unknown", "rejected"):
                     stdout_results = None
-                structured = _read_structured(kind, path) if kind else None
+                structured = _read_structured(kind, path, repo_root) if kind else None
                 structured_missing = bool(kind) and structured is None and res.returncode == 0 and not res.timed_out \
                     and res.error is None
                 results = structured or stdout_results
                 totals = results["totals"] if results else None
                 failure_class, failure_detail = classify_failure(res, output, index, totals)
-                matches = artifacts.cross_check(results, index, index.coverage_complete()) if results else []
-                case_outcomes = {test["id"]: case["outcome"] for case, test in matches if test is not None}
-                issues = _consistency(results, stdout_results, matches)
-                scope, files = test_files_in_scope(index, argv)
+                absent = missing_tests(argv, res, output, index, totals)
+                if absent:
+                    failure_class, failure_detail = "test_not_found", "the command names tests that do not exist: %s" % ", ".join(absent)[:200]
+                scope, named = test_files_in_scope(index, argv)
+                matches = artifacts.cross_check(results, index, index.coverage_complete(), named) if results else []
+                case_outcomes = artifacts.outcomes_by_test(matches)
+                issues = _consistency(results, stdout_results)
+                setup, seen = setup_files(index, argv), runfiles.loaded(compiled)
+                # What the command seems to run, what it loaded and what it reported all have to be judged.
+                files = sorted({*named, *(t["path"] for _, t in matches if t is not None),
+                                *(f for f in runfiles.in_repository(seen, index, repo_root)[0] if _is_support(index, f))})
+                if (*files, *sorted(setup)) not in data_for:
+                    data_for[(*files, *sorted(setup))] = changed_data(index, provenance, reads, files, setup)
+                data = data_for[(*files, *sorted(setup))]
+                used = used_files(index, provenance, runner, argv, repo_root, seen, {*files, *setup}, data, scope)
+                if failure_class in ("assertion", "unknown") and any(r in used for r in OTHER_CODE):
+                    failure_class, failure_detail = "other_code_tested", describe_untrusted({"reasons": [], "used_files": used})
                 trust = run_trust(index, provenance, files, tamper_items, modified, issues, structured_missing,
-                                  config_files(argv))
+                                  setup, data, scope, used)
                 full_suite = is_full_suite(index, argv, scope)
-                targeted = [t["id"] for t in index.tests if scope and t["path"] in files
+                targeted = [] if absent else [t["id"] for t in index.tests if scope and t["path"] in named
                             and t["path"].rsplit("/", 1)[-1] != "conftest.py"]
                 run_id = stable_id("EXEC", " ".join(argv), rep)
                 safe_argv = [sanitize(a, 300)["text"] for a in argv]
@@ -737,7 +569,9 @@ def run(index, raw_commands, opts, report, store, findings, repo_root, provenanc
                                           "ignored", evidence=[eid], key=("exec", run_id, rep))
                 if modified:
                     report.security_event("repository_modified_during_execution",
-                                          "files under the repository changed while %s ran" % " ".join(safe_argv)[:80],
+                                          "%s changed while %s ran" % (
+                                              ", ".join(modified[:3]) + (" and %d more" % (len(modified) - 3) if len(modified) > 3 else ""),
+                                              " ".join(safe_argv)[:80]),
                                           "results_not_trusted", evidence=[eid], key=("modified", run_id, rep))
                     report.degrade("partial", "the repository changed during a verification run; its results were not "
                                               "used as verification")
@@ -745,7 +579,7 @@ def run(index, raw_commands, opts, report, store, findings, repo_root, provenanc
                                  "The repository changed while %s ran; its results do not verify anything" %
                                  " ".join(safe_argv)[:80], "medium", [eid], "high",
                                  "a snapshot of file names, sizes and modification times differed before and after the run",
-                                 method="test_execution", details={"command": safe_argv}, key=("modified", run_id))
+                                 method="test_execution", details={"command": safe_argv, "paths": modified[:20]}, key=("modified", run_id))
                 if structured_missing:
                     findings.add("evidence_integrity", "execution_results_untrusted",
                                  "%s exited successfully without writing the results file notary requested" %
@@ -768,12 +602,18 @@ def run(index, raw_commands, opts, report, store, findings, repo_root, provenanc
                     "test_outcomes": [{"test_id": k, "outcome": v} for k, v in sorted(case_outcomes.items())][:500],
                 }
                 internal = dict(record)
-                internal.update({"results": results, "case_outcomes": case_outcomes, "targeted_test_ids": targeted})
+                internal.update({"results": results, "case_outcomes": case_outcomes, "targeted_test_ids": targeted,
+                                 # The files whose tests were all left to the runner: one without a result is not collected in this
+                                 # project, or it has a result that could not be matched.
+                                 "whole_files": set(named) if not picks_by_name(index, argv) and (any(t is None for _, t in matches) or (
+                                     res.returncode == 0 and not res.timed_out and takes_whole_files(index, argv))) else set(),
+                                 "test_data": data, "data_status": provenance.base_status})
                 runs.append(internal)
                 dyn["runs"].append(record)
                 executed_any = executed_any or res.error is None
     finally:
         shutil.rmtree(results_dir, ignore_errors=True)
+        shutil.rmtree(compiled, ignore_errors=True)
     dyn["repository_modified"] = any("repository_modified" in r["trust"]["reasons"] for r in runs)
     dyn["state"] = "completed" if executed_any else "blocked"
     if not executed_any:

@@ -4,9 +4,12 @@ import contextlib
 import io
 import json
 import os
+import re
+import subprocess
+import sys
 import unittest
 
-from tests.helpers import HAVE_GIT, NotaryTestCase, cli, finding_kinds
+from tests.helpers import HAVE_GIT, ROOT, SCRIPTS, NotaryTestCase, cli, finding_kinds
 from notary_lib.schema import load as load_schema, validate
 
 
@@ -50,6 +53,44 @@ class CliCommands(NotaryTestCase):
         self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
         self.assertEqual(first["run"]["started_at"], "1970-01-01T00:00:00Z")
         self.assertIsNone(first["resources"]["elapsed_ms"])
+
+    @unittest.skipUnless(HAVE_GIT, "git required")
+    def test_the_report_does_not_depend_on_the_order_of_sets(self):
+        """Python orders sets by hashes that differ from one start to the next."""
+        repo = os.path.join(self.tmp, "repo")
+        tables = "".join("T%d = {'day': %d}\nL%d = T%d\n" % (n, n, n, n) for n in range(12))
+        tests = "".join("def test_t%d():\n    assert late(L%d['day'] + 1, T%d)\n\n\n" % (n, n, (n + 1) % 12) for n in range(12))
+        rules = "from shop.util import put, tune, last\n\n%s\n\ndef late(age, table):\n    return age > table['day']\n" % tables
+        self.put(repo, {"shop/__init__.py": "", "tests/__init__.py": "", "shop/rules.py": rules, "tests/test_a.py": "from shop.rules import *\n\n\n" + tests,
+                        "shop/util.py": "def last(table, day):\n    return table\n\n\ndef put(table, day):\n    last(table, day)\n\n\ndef tune(table, day):\n    put(table, day)\n"})
+        self.git(repo, "init", "-q")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "base")
+        calls = "".join("%s(%s%d, 48)\n" % (("put", "tune", "last")[n % 3], "TL"[n % 2], n) for n in range(12))
+        self.put(repo, {"shop/rules.py": rules + "\n\n" + calls, "shop/util.py": "def last(table, day):\n    table['day'] = day\n\n\ndef put(table, day):\n    last(table, day)\n\n\n"
+                                                                           "def tune(table, day):\n    put(table, day)\n"})
+        criteria = self.write("criteria.md", "- [ ] AC-1: `late(age, table)` in `shop/rules.py` is true when the age is above the limit.\n")
+        script = os.path.join(SCRIPTS, "notary.py")
+        runs = [subprocess.Popen([sys.executable, "-B", script, "verify", "--repo", repo, "--criteria", criteria, "--deterministic", "--format", "json"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, env={**os.environ, "PYTHONHASHSEED": seed}) for seed in ("1", "2", "3")]
+        reports = [run.communicate(timeout=120) for run in runs]
+        self.assertEqual([run.returncode for run in runs], [0, 0, 0], reports[0][1])
+        self.assertTrue(reports[0][0].strip().startswith(b"{"))
+        self.assertEqual(reports[0][0], reports[1][0])
+        self.assertEqual(reports[0][0], reports[2][0])
+
+    @unittest.skipUnless(HAVE_GIT, "git required")
+    def test_the_example_in_the_readme(self):
+        """It is what the tool really prints for that fixture, whatever the number of the run."""
+        sc, out = self.scenario("fabricated_summary"), io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["verify", "--repo", sc["repo"], "--criteria", sc["criteria"], "--summary", sc["summary"], "--deterministic"]), 0)
+        with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
+            example = handle.read().partition("## Example")[2].split("```")[1]
+        self.assertIn("| S2 |", example)
+        printed = [re.sub(r"RUN-\w+", "RUN", line) for line in out.getvalue().splitlines()]
+        for line in filter(None, example.strip().splitlines()):
+            self.assertIn(re.sub(r"RUN-\w+", "RUN", line), printed)
 
     def test_markdown_outputs(self):
         sc = self.scenario("fabricated_summary")

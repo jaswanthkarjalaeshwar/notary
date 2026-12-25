@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 from .common import InputError, UsageError, decode_text, severity_at_least, sha256_bytes
 from .ledger import EXECUTION_RULES, RULE_STATUS, STATUSES
@@ -132,7 +133,7 @@ EMPTY_DIFF_REASON = ("The diff is empty: nothing is under review, so no evidence
                      "Check that the base names a commit from before the work.")
 
 
-def caller_claim_lines(vouching, accept_host_execution, has_base):
+def caller_claim_lines(vouching, accept_host_execution, has_base, passed_on=()):
     """Gate reasons for the flags with which the caller vouches for something notary does not check."""
     lines = []
     for item in vouching:
@@ -149,6 +150,9 @@ def caller_claim_lines(vouching, accept_host_execution, has_base):
     if accept_host_execution:
         lines.append("Caller claim --accept-host-execution: the caller accepted running tests on this host without an "
                      "isolation signal notary could detect.")
+    if passed_on:
+        lines.append("Caller claim --pass-env %s: the tests saw these variables of the caller's environment, which can change "
+                     "what they load and how they run." % ", ".join(passed_on[:10]))
     return lines
 
 
@@ -165,8 +169,10 @@ def review_from_report(report):
         vouching.append({"path": safe_rel(item["path"]), "files": clean(item.get("files")),
                          "changed_since_base": clean(item.get("changed_since_base"))})
     has_base = isinstance(scope.get("base"), dict)
+    passed_on = inv.get("pass_env") if isinstance(inv.get("pass_env"), list) else []
+    passed_on = [n for n in passed_on if isinstance(n, str) and re.match(r"^[A-Za-z_][A-Za-z0-9_()]{0,99}$", n)]
     return {"diff_empty": scope.get("diff_empty") is True,
-            "caller_claims": caller_claim_lines(vouching, inv.get("accept_host_execution") is True, has_base)}
+            "caller_claims": caller_claim_lines(vouching, inv.get("accept_host_execution") is True, has_base, passed_on)}
 
 
 def decide(entries, findings, security_events, policy, policy_ref, evidence_by_id=None, ledger_verified=True,
@@ -188,6 +194,18 @@ def decide(entries, findings, security_events, policy, policy_ref, evidence_by_i
                                     "untrusted input. Re-run verify, or pass --manifest and --repo so notary can confirm "
                                     "the hashes and the repository fingerprint.")
     return result
+
+
+# Findings that keep the decision below "ready" whatever the tests say.
+FINDING_EXCEPTIONS = {
+    "tests_removed": "Check that this was intended.",
+    "tests_rewritten": "Check that the tests still ask for the right thing.",
+    "file_not_in_git": "Add the file to git, or check that the build creates it.",
+    "tests_failed": "Check whether they failed before the change too.",
+    "command_failed": "Check why the command failed.",
+}
+# Findings that leave open whether the tests a command selects pass.
+FINDING_GAPS = ("results_missing",)
 
 
 def _decide(entries, findings, security_events, policy, policy_ref, evidence_by_id):
@@ -234,8 +252,11 @@ def _decide(entries, findings, security_events, policy, policy_ref, evidence_by_
     missing = [e for e, s in considered if s in ie["statuses"]]
     ex = policy["exceptions"]
     bad_blocks = [e for e, s in considered if s == "blocked" and e.get("status_reason") not in ex["allowed_block_reasons"]]
-    if missing or bad_blocks:
+    gaps = [f for f in findings if f.get("kind") in FINDING_GAPS]
+    if missing or bad_blocks or gaps:
         result["decision"] = "insufficient_evidence"
+        for f in gaps[:10]:
+            reasons.append("%s." % f.get("title"))
         for e in missing[:10]:
             reasons.append("%s %s is untested: %s." % (e.get("source", "").replace("_", " "), e.get("label"),
                                                        e.get("status_reason")))
@@ -279,6 +300,10 @@ def _decide(entries, findings, security_events, policy, policy_ref, evidence_by_
                            "uncertainty": "Verified items rely on tests the caller vouched for although they changed "
                                           "since the base (%s); notary cannot tell whether they are independent of the "
                                           "change." % ", ".join(vouched[:5])})
+    for finding in findings:
+        if finding.get("kind") in FINDING_EXCEPTIONS:
+            exceptions.append({"entry": None, "id": finding.get("id"), "status": "finding", "reason": finding.get("kind"),
+                               "uncertainty": "%s. %s" % (finding.get("title"), FINDING_EXCEPTIONS[finding.get("kind")])})
     modified = [ev for ev in security_events if ev.get("kind") == "repository_modified_during_execution"]
     if modified:
         exceptions.append({"entry": None, "id": None, "status": "security_event",

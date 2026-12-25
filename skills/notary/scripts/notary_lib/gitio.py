@@ -204,6 +204,31 @@ class Git:
             return None
         return sorted(n.decode("utf-8", "replace") for n in out.split(b"\x00") if n)
 
+    def ignored(self):
+        """Files git ignores. A folder that is ignored as a whole is listed once, with a slash at the end."""
+        out = self.ok(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"])
+        return sorted(n.decode("utf-8", "replace") for n in (out or b"").split(b"\x00") if n)
+
+    def ignores(self, rels):
+        """Which of these files git ignores. Tracked files never count as ignored."""
+        res = self.run(["check-ignore", "-z", "--stdin"], input_bytes=b"".join(r.encode("utf-8", "surrogateescape") + b"\0" for r in sorted(rels)))
+        return {n.decode("utf-8", "replace") for n in (res.stdout or b"").split(b"\0") if n} if not res.error and not res.timed_out else set()
+
+    def same_above(self, base, path):
+        """Whether a file of this git repository that lies above the analysed folder still equals ``base``."""
+        top = self.ok(["rev-parse", "--show-toplevel"])
+        if not (top and base):
+            return False
+        rel = os.path.relpath(os.path.realpath(path), os.path.realpath(top.decode("utf-8", "replace").strip())).replace("\\", "/")
+        out = None if rel.startswith("..") else self.ok(["rev-parse", "--verify", "--quiet", "--end-of-options", "%s:%s" % (base, rel)])
+        sha = (out or b"").decode("ascii", "replace").strip()
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(8 * 1024 * 1024)
+        except OSError:
+            return False
+        return bool(sha) and sha in (blob_id(data, len(sha)), blob_id(data.replace(b"\r\n", b"\n"), len(sha)))
+
     def tree_entries(self, rev: str):
         """{path: blob_sha} for regular files at a commit, relative to the analysed root."""
         out = self.ok(["ls-tree", "-r", "-z", "--end-of-options", rev, "--", "."])

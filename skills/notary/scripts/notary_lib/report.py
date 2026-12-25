@@ -204,7 +204,7 @@ def render_markdown(report, detail="summary"):
         for reason in [r for r in gate["reasons"] if not r.startswith("Caller claim")][: (8 if detail == "summary" else 50)]:
             lines.append("* " + _cell(reason, 300))
         for ex in gate.get("exceptions", [])[: (8 if detail == "summary" else 50)]:
-            subject = ex.get("entry") or ("caller claims" if ex.get("status") == "caller_claim" else "inputs")
+            subject = ex.get("entry") or {"caller_claim": "caller claims", "finding": "repository"}.get(ex.get("status"), "inputs")
             lines.append("* Exception: %s (%s): %s" % (_cell(subject, 40), _cell(ex.get("reason"), 60),
                                                         _cell(ex.get("uncertainty"), 200)))
         if claims:

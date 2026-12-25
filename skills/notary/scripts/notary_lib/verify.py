@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 
-from . import artifacts, diffparse, dynamic, extract, gate, gitio, regress, scans, wtdiff
+from . import artifacts, diffparse, dynamic, extract, failures, gate, gitio, oldtests, regress, scans, testdata, wtdiff
 from . import ledger as ledger_mod
 from . import provenance as provenance_mod
 from .common import (EXIT_BLOCKED, EXIT_OK, InputError, UsageError, decode_text, read_input_file, sha256_bytes,
@@ -48,9 +49,9 @@ class Workspace:
             self.git.close()
 
     def build_index(self):
-        listed = None
+        listed, ignored = None, ()
         if self.is_git:
-            listed = self.git.ls_files()
+            listed, ignored = self.git.ls_files(), self.git.ignored()
             self.preflight = self.git.preflight()
             for risky in self.preflight["risky_keys"]:
                 self.report.security_event("git_config_risky", "git config %s (%s origin)" % (risky["key"], risky["origin"]),
@@ -60,7 +61,9 @@ class Workspace:
                                  "content, so they were not run; changed files were compared as stored bytes."
                                  % ", ".join(self.preflight["filter_drivers"][:5]))
         index = RepoIndex(self.fs)
-        index.build(listed, tracked=listed is not None)
+        index.build(listed, tracked=listed is not None, ignored=ignored)
+        for rel in index.ignored_folders[:20]:
+            self.report.skipped.append({"path": rel, "reason": "git ignores this folder and it holds too many files to look into"})
         if self.is_git:
             self.fingerprint, info = wtdiff.fingerprint(self.git, self.fs, self.git.untracked() or [],
                                                         self.args.max_file_bytes, self.args.max_total_bytes)
@@ -293,10 +296,7 @@ def _artifacts(args, report, index, ws, diff, store, findings):
                                      method="artifact_review", details={"input": iid}, key=(iid, "stale")))
         if parsed["format"] in ("malformed",):
             reasons.append("malformed")
-        case_outcomes = {}
-        for case, test in matches:
-            if test is not None:
-                case_outcomes[test["id"]] = case["outcome"]
+        case_outcomes = artifacts.outcomes_by_test(matches)
         usable = not reasons and parsed.get("totals") is not None
         out.append({"input_id": iid, "ref": ref, "format": parsed["format"], "sha256": digest, "totals": parsed.get("totals"),
                     "declared": parsed.get("declared"), "issues": parsed["issues"][:20], "usable": usable,
@@ -386,7 +386,8 @@ def _base_section(ws, diff_info):
 
 def _provenance_section(index, origin):
     support = {rel for rel, a in list(index.py.items()) + list(index.js.items()) if getattr(a, "is_test", False)}
-    files = sorted({t["path"] for t in index.tests} | support | {f for f in index.files if provenance_mod.is_harness(f)})
+    files = sorted({t["path"] for t in index.tests} | support | {f for f in index.files if provenance_mod.is_harness(f)}
+                   | {r["path"] for r in origin.removed_tests} | set(origin.removed_harness()))
     rows = [{"path": f, "status": origin.status(f), "harness": provenance_mod.is_harness(f)} for f in files[:300]]
     summary = {}
     for row in rows:
@@ -411,6 +412,83 @@ def _uncovered_changes(index, diff, entries, store, findings):
         findings.add("traceability", "uncovered_change", "%s changed but no claim or criterion describes the change" % rel,
                      "medium", [ev], "medium", "the file is in the diff and no ledger entry links to it",
                      method="diff_analysis", details={"path": rel}, key=(rel, "uncovered"))
+
+
+def _files_not_in_git(index, origin, store, findings):
+    """New code that needs a file git ignores works on this machine only."""
+    needed = {}
+    for rel in index.hidden:
+        for user in sorted(index.importers.get(rel, ())):
+            word = rel.rsplit("/", 2)[-2] if rel.endswith("/__init__.py") else rel.rsplit("/", 1)[-1].split(".")[0]
+            if user not in index.hidden and not re.search(r"\b%s\b" % re.escape(word), origin.base_text(user)):
+                needed.setdefault(rel, user)
+    if not needed:
+        return
+    rel, user = sorted(needed.items())[0]
+    evidence = [store.add("static_implementation", "%s imports %s, which git ignores" % (u, r), path=u, event="needs %s" % r,
+                          method="static_analysis") for r, u in sorted(needed.items())[:20]]
+    findings.add("evidence_integrity", "file_not_in_git", "%s needs %s%s, which git ignores, so a fresh copy of the repository does not work" % (
+        user, rel, "" if len(needed) == 1 else " and %d more" % (len(needed) - 1)), "medium", evidence, "high",
+        "the import resolves to a file that is neither tracked nor listed as new", method="static_analysis",
+        details={"paths": sorted(needed)[:50]}, key="not_in_git")
+
+
+def _old_tests(index, diff, origin, criteria_text, store, findings):
+    """Deleting or softening the check that fails makes the rest pass, so both are reported unless the user vouched for the file."""
+    old = oldtests.OldTests(index, origin)
+    origin.removed_tests = old.removed()
+    for kind, verb, found, basis in (
+            ("tests_removed", "deletes", origin.removed_tests, "the tests are in the base revision and no longer exist"),
+            ("tests_rewritten", "rewrites", old.rewritten(diff, (criteria_text or "").lower()), "lines these files have in the base revision are gone or different")):
+        left = [r for r in found if not origin.vouched(r["path"])]
+        if not left:
+            continue
+        said = ["%s in %s" % (r["names"][0] if len(r["names"]) == 1 else "%d tests" % len(r["names"]), r["path"]) if r["names"] else r["path"] for r in left]
+        evidence = [store.add("static_implementation", "%s: in the base revision, %s since" % (text, "deleted" if kind == "tests_removed" else "rewritten"),
+                              path=r["path"], event=kind[len("tests_"):], method="diff_analysis") for r, text in list(zip(left, said))[:20]]
+        about = ", although %s, which was tested there, still exists" % left[0]["subject"] if left[0].get("subject") else ""
+        findings.add("test_integrity", kind, "The change %s %s%s%s" % (
+            verb, said[0], about, " and more in %d other file%s" % (len(left) - 1, "" if len(left) == 2 else "s") if len(left) > 1 else ""),
+            "medium", evidence, "high", basis, method="diff_analysis",
+            details={"paths": [r["path"] for r in left][:50], "tests": [n for r in left for n in r["names"]][:50]}, key=kind[len("tests_"):])
+
+
+def _set_older_aside(index, diff, origin, entries, store, findings):
+    """What the change did not touch is not held against it.
+
+    Weak spots that were there before stay in the report with low severity when an item relies on that test. The others
+    are summed up in one finding, because an old project has many of them.
+    """
+    tests = {t["id"]: t for t in index.tests}
+    linked = {fid for e in entries for fid in e["findings"]}
+    rest = []
+    for f in list(findings.items.values()):
+        d = f["details"]
+        if f["category"] != "test_integrity" or not d.get("path") or not d.get("line"):
+            continue
+        old = d.get("before_change")
+        if old is None:
+            test = tests.get(d.get("test_id")) or {}
+            old = origin.before_change(d["path"], diff, min(d["line"], test.get("line", d["line"])), max(d["line"], test.get("end_line", d["line"])))
+            if old and f["kind"] == "mocks_unit_under_test":  # the mock can come from setUp or from a fixture
+                around = [d["path"]] + [c for c in index.files if c.endswith("conftest.py") and d["path"].startswith(c[:-len("conftest.py")])]
+                old = all(origin.base_status(c) == "unchanged_from_base" for c in around)
+        if old:
+            f["severity"], d["before_change"] = "low", True
+            if f["id"] not in linked:
+                rest.append(findings.items.pop(f["id"]))
+        else:
+            d.pop("before_change", None)
+    if not rest:
+        return
+    kept = {e for f in findings.items.values() for e in f["evidence"]} | {e for entry in entries for e in entry["evidence"]}
+    for eid in {e for f in rest for e in f["evidence"]} - kept:
+        store.items.pop(eid, None)
+    kinds = sorted({f["kind"] for f in rest})
+    findings.add("test_integrity", "older_findings", "%d weak spot%s in tests and settings that the change did not touch" % (
+        len(rest), "" if len(rest) == 1 else "s"), "info", [], "high", "these lines are the same in the base revision", method="diff_analysis",
+        details={"by_kind": {k: sum(f["kind"] == k for f in rest) for k in kinds}, "paths": sorted({f["details"]["path"] for f in rest})[:50],
+                 "listed_by": "notary scan-tests"}, key="older")
 
 
 def run_verify(args, ctx, report):
@@ -448,17 +526,22 @@ def _run_verify(args, ctx, report, ws):
     per_test = scans.scan_tests(index, diff, store, findings, criteria_text or "")
     scans.scan_ci(index, store, findings)
     scans.scan_completion(index, diff, store, findings)
-    tamper_items = scans.scan_harness(index, store, findings)
-    trusted = []
+    origin = provenance_mod.Provenance(ws.git if ws.is_git else None, ws.fs, diff_info)
     for raw in getattr(args, "trusted_tests", None) or []:
         rel = safe_rel(raw)
-        if rel is None or not (ws.fs.exists(rel) or ws.fs.isdir(rel)):
+        if rel is None or not (ws.fs.exists(rel) or ws.fs.isdir(rel) or rel in (origin.base_entries or {})):
             raise UsageError("--trusted-tests path is not inside the repository or does not exist: %s" % raw)
-        trusted.append(rel)
-    origin = provenance_mod.Provenance(ws.git if ws.is_git else None, ws.fs, diff_info, trusted)
+        origin.trusted.append(rel)
+    origin.ignored = set(index.ignored)
+    _old_tests(index, diff, origin, criteria_text, store, findings)
+    _files_not_in_git(index, origin, store, findings)
+    reviewed = {f for f in index.imports_of
+                if not (index.is_test_file(f) or provenance_mod.is_harness(f)) and origin.agent_controlled(f)}
+    tamper_items = scans.scan_harness(index, store, findings, origin, diff, reviewed | dynamic.import_closure(index, reviewed))
     report.sections["test_provenance"] = _provenance_section(index, origin)
-    vouching = origin.vouch_summary(index.files)
-    caller_claims = gate.caller_claim_lines(vouching, bool(args.accept_host_execution), origin.base is not None)
+    vouching = origin.vouch_summary(sorted(set(index.files) | set(origin.base_entries or ())))
+    passed_on = sorted({n for n in args.pass_env or () if n in os.environ}) if args.allow_exec else []
+    caller_claims = gate.caller_claim_lines(vouching, bool(args.accept_host_execution), origin.base is not None, passed_on)
     review = {"diff_empty": bool(diff_info.get("empty")), "caller_claims": caller_claims}
     arts = _artifacts(args, report, index, ws, diff, store, findings)
     dyn = {"requested": False, "state": "not_requested", "reasons": [], "runs": []}
@@ -477,9 +560,11 @@ def _run_verify(args, ctx, report, ws):
                                   "claim can be verified by execution in this run.")
     report.unavailable.append("network")
     report.limitations.append("notary makes no network requests; deployments and live third-party behaviour cannot be observed.")
-    builder = LedgerBuilder(index, diff, diff_info, store, findings, per_test, runs, arts, dyn, contradictions)
+    builder = LedgerBuilder(index, diff, diff_info, store, findings, per_test, runs, arts, dyn, contradictions, origin=origin)
     entries, trace = builder.build(criteria, claims + plan)
     _uncovered_changes(index, diff, entries, store, findings)
+    failures.report(index, origin, diff, runs, arts, entries, findings)
+    _set_older_aside(index, diff, origin, entries, store, findings)
     impact = _impact(args, report, index, ws, entries)
     if impact and impact.get("unmapped_files"):
         for rel in impact["unmapped_files"][:50]:
@@ -528,7 +613,7 @@ def _run_verify(args, ctx, report, ws):
     report.sections["invocation"] = {
         "base": getattr(args, "base", None), "head": getattr(args, "head", None),
         "allow_exec": bool(args.allow_exec), "commands": [r["argv"] for r in dyn.get("runs", []) if r.get("repetition") == 1],
-        "accept_host_execution": bool(args.accept_host_execution), "trusted_tests": vouching, "caller_claims": caller_claims,
+        "accept_host_execution": bool(args.accept_host_execution), "trusted_tests": vouching, "pass_env": passed_on, "caller_claims": caller_claims,
         "repeat": int(args.repeat or 1),
         "exec_timeout": float(args.exec_timeout), "deterministic": bool(args.deterministic),
     }
@@ -571,6 +656,10 @@ def _next_actions(report, entries, finding_list, dyn, arts):
     if [a for a in arts if not a["usable"]]:
         report.action("Regenerate the test results by running the tests again in a clean environment.",
                       "Some supplied test results were stale, inconsistent or unrecognized.")
+    broken = [f for f in finding_list if f["kind"] in ("tests_failed", "results_missing", "command_failed")]
+    if broken:
+        report.action("Look at the commands that failed: %s." % "; ".join(f["title"] for f in broken[:3]),
+                      "No claim or criterion mentions these failures. A test that failed before the change too can be left out with a narrower command.")
     integrity = [f for f in finding_list if f["category"] == "test_integrity" and f["severity"] in ("high", "medium")]
     if integrity:
         report.action("Review the test integrity findings before trusting the related tests (%d)." % len(integrity),

@@ -84,6 +84,8 @@ def parse_junit(text: str):
         result["issues"].append({"kind": "malformed_xml", "detail": str(exc)[:200]})
         return result
     suites = [root] if root.tag == "testsuite" else [s for s in root.iter("testsuite")]
+    if root.tag == "testsuites" and root.find("testcase") is not None:
+        suites.insert(0, root)  # Node lists tests outside any describe block here
     if root.tag not in ("testsuite", "testsuites"):
         result["issues"].append({"kind": "unexpected_root", "detail": "root element is <%s>" % root.tag[:40]})
     declared = {"tests": 0, "failed": 0, "errors": 0, "skipped": 0}
@@ -121,8 +123,9 @@ def parse_junit(text: str):
                 result["timestamps"].append(epoch)
         attrs = {"tests": suite.get("tests"), "failed": suite.get("failures"), "errors": suite.get("errors"),
                  "skipped": suite.get("skipped") if suite.get("skipped") is not None else suite.get("disabled")}
+        inner = suite.findall("testsuite")
         for key, value in attrs.items():
-            if value is None:
+            if value is None or suite is root and root.tag == "testsuites":
                 continue
             try:
                 number = int(float(value))
@@ -131,7 +134,8 @@ def parse_junit(text: str):
                 continue
             have_declared = True
             declared[key] += number
-            if number != counted[key]:
+            # Suites inside a suite: some tools count them as one entry, others count the tests in them.
+            if number != counted[key] and not (inner and counted[key] <= number <= counted[key] + len(inner) + len(list(suite.iter("testcase")))):
                 result["issues"].append({
                     "kind": "count_mismatch",
                     "detail": "testsuite %r declares %s=%d but lists %d" % ((suite.get("name") or "")[:60], key, number, counted[key]),
@@ -249,18 +253,19 @@ def parse_unittest(text: str):
                     parts = parts[:-1]
                 outcome = ("passed" if outcome_text == "ok" else "failed" if outcome_text == "FAIL" else
                            "error" if outcome_text == "ERROR" else "xfail" if outcome_text == "expected failure" else
-                           "xpass" if outcome_text == "unexpected success" else "skipped")
+                           "failed" if outcome_text == "unexpected success" else "skipped")
                 result["cases"].append({"name": m.group("name")[:300], "classname": ".".join(parts)[:300], "file": "",
                                         "outcome": outcome})
         i += 1
     declared = None
     if ran is not None:
-        declared = {"tests": ran, "failed": detail.get("failures", 0), "errors": detail.get("errors", 0),
+        # A test that was expected to fail and passed makes the run fail, so it counts as a failure.
+        declared = {"tests": ran, "failed": detail.get("failures", 0) + detail.get("unexpected successes", 0), "errors": detail.get("errors", 0),
                     "skipped": detail.get("skipped", 0) + detail.get("expected failures", 0)}
         declared["passed"] = ran - declared["failed"] - declared["errors"] - declared["skipped"]
         if status == "OK" and (declared["failed"] or declared["errors"]):
             result["issues"].append({"kind": "status_mismatch", "detail": "OK status with failures or errors"})
-        if status == "FAILED" and not (declared["failed"] or declared["errors"] or detail.get("unexpected successes")):
+        if status == "FAILED" and not (declared["failed"] or declared["errors"]):
             result["issues"].append({"kind": "status_mismatch", "detail": "FAILED status without failure counts"})
     if result["cases"] and declared is not None:
         totals = _totals(result["cases"])
@@ -365,31 +370,86 @@ def case_key(case):
     return hint, name
 
 
+_HOLE = re.compile(r"\$\{[^}]*\}|%[sdifjop#$]|\$[A-Za-z_][\w.]*")
+_WORST = {"error": 0, "failed": 1, "passed": 2, "xpass": 3, "xfail": 4, "skipped": 5}
+
+
+def outcomes_by_test(matches):
+    """{test id: outcome} when several cases belong to one test, as with parameters: the worst one, and skips only when nothing ran."""
+    out = {}
+    for case, test in matches:
+        if test is not None:
+            out[test["id"]] = min(out.get(test["id"], "skipped"), case["outcome"], key=lambda o: _WORST.get(o, 0))
+    return out
+
+
+def _written_as(index, name):
+    """Tests whose name in the source is only a part of the reported one: titles with values filled in and numbered cases."""
+    found = []
+    for test in index.tests:
+        if test.get("language") == "js":
+            if _HOLE.search(test["name"]) and len(_HOLE.sub("", test["name"]).strip()) > 2 and re.fullmatch(".*".join(re.escape(p) for p in _HOLE.split(test["name"])), name, re.S):
+                found.append(test)
+        elif test.get("has_params") and re.fullmatch(re.escape(test["name"]) + r"_\d+(?:_.*)?", name):
+            found.append(test)
+    return found
+
+
+def _family(index, rel, name):
+    """A class and the classes of the same file it inherits from, nearest first."""
+    bases, out, todo = getattr(index.py.get(rel), "class_bases", {}), [], [name]
+    while todo:
+        name = todo.pop(0)
+        if name not in out:
+            out.append(name)
+            todo += bases.get(name, ())
+    return out
+
+
 def match_case(index, case):
     """Find the repository test for an artifact case, or None."""
     hint, name = case_key(case)
     if not name:
         return None
-    candidates = [t for t in index.tests if t["name"] == name or t["qualname"] == name]
-    if not candidates:
-        return None
-    if len(candidates) == 1:
-        return candidates[0]
-    hint_mod = hint.replace("/", ".").replace("\\", ".")
-    hint_mod = re.sub(r"\.(?:py|[cm]?[jt]sx?)$", "", hint_mod)
-    best = []
+    candidates = [t for t in index.tests if t["name"] == name or t["qualname"] == name] or _written_as(index, name)
+    if len(candidates) < 2:
+        return candidates[0] if candidates else None
+    file = re.sub(r"\.(?:py|[cm]?[jt]sx?)$", "", hint)
+    place = file.replace("/", ".").replace("\\", ".")
+    best = {}
     for test in candidates:
         module = re.sub(r"\.(?:py|[cm]?[jt]sx?)$", "", test["path"]).replace("/", ".")
-        cls = test.get("class") or ""
-        if hint_mod and (hint_mod == module or hint_mod.startswith(module) or module.endswith(hint_mod) or
-                         (cls and hint_mod.endswith(cls) and module in hint_mod)):
-            best.append(test)
-    if len(best) == 1:
-        return best[0]
-    return None
+        if not place or not (place == module or module.endswith("." + place) or place.startswith(module + ".")
+                             or file == hint and "." in place and module.endswith("." + place.rsplit(".", 1)[0])):
+            continue
+        # The class is named by the case, or it is one that the named class inherits the test from.
+        family = _family(index, test["path"], place.rsplit(".", 1)[-1])
+        owner = test.get("class")
+        best.setdefault(family.index(owner) if owner in family else 90 if owner is None else 99, []).append(test)
+    return best[min(best)][0] if best and len(best[min(best)]) == 1 else None
 
 
-def cross_check(result, index, coverage_complete: bool):
+def _is_doctest(index, name):
+    """Examples in documentation are reported under the name of the function or the file that holds them."""
+    parts = name.split(".")
+    return name in index.file_set or any(index.resolve_py(".".join(parts[:n])) for n in range(1, len(parts)))
+
+
+def _alike(index, matches, files):
+    """Tests that share a title, when the results do not say which is which: certain as soon as there is one result
+    for each of them and all these results agree. ``files`` are the test files of the run, if known."""
+    taken, unclear = {test["id"] for _, test in matches if test is not None}, {}
+    for at, (case, test) in enumerate(matches):
+        if test is None:
+            unclear.setdefault(case_key(case)[1], []).append(at)
+    for name, places in unclear.items():
+        tests = [t for t in index.tests if t["name"] == name and t["id"] not in taken and not t.get("skip") and (files is None or t["path"] in files)]
+        if len(tests) == len(places) and len({matches[at][0]["outcome"] for at in places}) == 1:
+            for at, test in zip(places, tests):
+                matches[at] = (matches[at][0], test)
+
+
+def cross_check(result, index, coverage_complete: bool, files=None):
     """Repository cross-checks. Adds issues to ``result`` and returns per-case matches."""
     matches = []
     unknown = []
@@ -400,7 +460,7 @@ def cross_check(result, index, coverage_complete: bool):
         if test is None:
             if index.tests and coverage_complete:
                 _, name = case_key(case)
-                if not any(t["name"] == name or t["qualname"] == name for t in index.tests):
+                if not any(t["name"] == name or t["qualname"] == name for t in index.tests) and not _written_as(index, name) and not _is_doctest(index, name):
                     unknown.append(name)
             continue
         skip = test.get("skip")
@@ -414,4 +474,5 @@ def cross_check(result, index, coverage_complete: bool):
         result["issues"].append({"kind": "contradicts_source",
                                  "detail": "%d test(s) reported as passed are skipped in the source, for example %r" % (
                                      len(contradicts), contradicts[0][:80])})
+    _alike(index, matches, files)
     return matches

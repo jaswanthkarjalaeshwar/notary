@@ -52,6 +52,7 @@ _PROCESS_CALLS = {
 _DELETE_CALLS = {"shutil.rmtree", "os.remove", "os.unlink", "os.rmdir", "os.removedirs", "shutil.move"}
 _DYNAMIC_EXEC = {"eval", "exec", "compile", "__import__", "importlib.import_module", "marshal.loads", "pickle.loads",
                  "ctypes.CDLL", "ctypes.cdll.LoadLibrary"}
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _BUILTINS = {
     "len", "str", "int", "float", "bool", "dict", "list", "set", "tuple", "frozenset", "sorted", "min", "max",
     "sum", "any", "all", "isinstance", "issubclass", "type", "range", "enumerate", "zip", "print", "repr",
@@ -85,6 +86,9 @@ UNITTEST_INTERNALS = {
     "_feedErrorsToResult", "defaultTestResult", "_addSkip", "doCleanups", "addFailure", "addError", "wasSuccessful",
 }
 BUILTIN_ASSERTIONS = {n for n in dir(_unittest.TestCase) if n.startswith(("assert", "fail"))}
+_RECORD_OFF = {"dont_write_bytecode", "pycache_prefix"}
+# Helpers of test libraries that code outside of tests has no use for.
+_EQUALS_OTHERS = {"unittest.mock.ANY", "mock.ANY", "mock.mock.ANY", "pytest.approx"}
 _EXIT_CALLS = {"os._exit", "sys.exit", "exit", "quit", "os.abort"}
 RUNNER_OUTPUT = re.compile(
     r"Ran (?:\d+|%[sd]|\{\w*\}) tests? in\b|\.\.\. ok(?:\s*$|\\n)|\b(?:\d+|%[sd]|\{\w*\}) passed\b.{0,40}\bin [\d.%sdf{}]+s\b"
@@ -230,6 +234,67 @@ def is_test_path(rel: str) -> bool:
     return any(seg in ("tests", "test", "testing", "__tests__", "spec", "specs") for seg in segments)
 
 
+strict = False  # raise errors of the analysis itself, as with --debug and in the tests
+CUT = "*"  # in a list of calls: everything after this takes part as well, in an order that was not worked out
+DEEP = 40  # so many names that are made from each other are followed; beyond that whatever the file imports can take part
+
+
+def shorten(chains, limit=60):
+    """The same lists of calls without repeats. Of those beyond the limit only the names are kept, after CUT."""
+    kept = {}
+    for c in chains:
+        if len(set(c)) < len(c) > 2:  # the first and the last place of a name say all there is to know
+            last = {n: i for i, n in enumerate(c)}
+            first = {n: i for i, n in zip(range(len(c) - 1, -1, -1), reversed(c))}
+            c = tuple(n for i, n in enumerate(c) if i in (first[n], last[n]))
+        kept[c] = None
+    kept = list(kept)
+    return kept if len(kept) <= limit else kept[:limit] + [(CUT, *sorted({n.lstrip(".") for c in kept[limit:] for n in c} - {CUT}))]
+
+
+def shorten_checks(found, limit=400):
+    """The same for [(what, line, *calls), ...]."""
+    found, more = list(dict.fromkeys(found)), {}
+    for what, _, *names in found[limit:]:
+        more.setdefault(what, set()).update(n.lstrip(".") for n in names)
+    return found[:limit] + [(what, 0, CUT, *sorted(names - {CUT})) for what, names in more.items()]
+
+
+def receiver(chain):
+    """The calls behind the object that a method is called on: a dot in front of the first one says so."""
+    return chain if chain[0] == CUT else ("." + chain[0].lstrip("."), *chain[1:])
+
+
+def _row(node):
+    """The values of one row in a list of cases: a tuple, a list or ``pytest.param(...)``."""
+    if isinstance(node, (ast.Tuple, ast.List)):
+        values = node.elts
+    elif isinstance(node, ast.Call) and (dotted(node.func) or "").split(".")[-1] == "param":
+        values = node.args
+    else:
+        return None
+    return None if any(isinstance(v, ast.Starred) for v in values) else values
+
+
+def _owner(node):
+    """What an expression such as ``a.b[0]`` or ``self.a[0].b`` starts with: (name, whether it is an attribute of self)."""
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        if isinstance(node, ast.Attribute) and dotted(node.value) in ("self", "cls"):
+            return node.attr, True
+        node = node.value
+    return (node.id, False) if isinstance(node, ast.Name) else (None, False)
+
+
+def _parameters(fn):
+    """{parameter: its default value or None}"""
+    a = fn.args
+    plain = [*a.posonlyargs, *a.args]
+    found = dict.fromkeys(x.arg for x in [*plain, *a.kwonlyargs, *(y for y in (a.vararg, a.kwarg) if y)])
+    found.update((x.arg, d) for x, d in zip(plain[len(plain) - len(a.defaults):], a.defaults))
+    found.update((x.arg, d) for x, d in zip(a.kwonlyargs, a.kw_defaults))
+    return {name: default for name, default in found.items() if name not in ("self", "cls")}
+
+
 class PyAnalysis:
     def __init__(self, rel: str):
         self.rel = rel
@@ -241,6 +306,7 @@ class PyAnalysis:
         self.imports = []
         self.names_used = set()
         self.calls_used = set()
+        self.on_import = set()  # those that stand outside of functions, and decorators, see ``callee``
         self.tests = []
         self.routes = []
         self.raw_findings = []
@@ -249,12 +315,45 @@ class PyAnalysis:
         self.exports = []
         self.class_bases = {}
         self.class_methods = {}
+        self.attributes = []  # values that classes set: symbols of the kind "attribute"
         self.main_calls = set()
         self.string_constants = []
         self.tamper = []
+        self.record_off = []  # lines that move or switch off compiled files, which name the files a run loads
         self.fixtures = {}
+        self.plugins = []  # modules that pytest_plugins names
         self.assertion_functions = []
+        self.renamed = {}  # from x import a as b: {b: a}
+        self.helpers = {}  # functions of a test file that are not tests: {name: which calls decide what, see _chains}
         self.reach_unknown = []
+
+
+def callee(node):
+    """(the first name before the dots, None without any and "" for something else than a name; the name that is called) for ``rules.HOURS.update``."""
+    first = node
+    while isinstance(first, (ast.Attribute, ast.Subscript, ast.Call)):
+        first = first.func if isinstance(first, ast.Call) else first.value
+    return None if first is node else getattr(first, "id", ""), getattr(node, "id", None) or getattr(node, "attr", None)
+
+
+def _called_on_import(tree):
+    """What is called outside of functions, with decorators and the functions that ``map`` gets."""
+    out, queue = set(), list(tree.body)
+    while queue:
+        node = queue.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            out.update(map(callee, node.decorator_list))
+            queue += node.decorator_list
+            if not isinstance(node, ast.ClassDef):
+                queue += [*node.args.defaults, *(d for d in node.args.kw_defaults if d is not None)]
+                continue
+        elif isinstance(node, ast.Call):
+            out.update(map(callee, [node.func, *node.args[:1]]))
+        elif isinstance(node, ast.If) and any(isinstance(n, ast.Name) and n.id == "__name__" for n in ast.walk(node.test)):
+            queue += node.orelse
+            continue
+        queue.extend(ast.iter_child_nodes(node))
+    return {(on, name) for on, name in out if name}
 
 
 def analyze(rel: str, source: str) -> PyAnalysis:
@@ -273,6 +372,11 @@ def analyze(rel: str, source: str) -> PyAnalysis:
         _Analyzer(result, lines, comments).run(tree)
     except RecursionError:
         result.parse_error = "RecursionError: source too deeply nested"
+    except Exception as exc:  # one odd file must not cost the whole report; it counts as not analysed
+        if strict:
+            raise
+        result = PyAnalysis(rel)
+        result.parse_error = "internal error: %s: %s" % (type(exc).__name__, str(exc)[:160])
     return result
 
 
@@ -281,7 +385,16 @@ class _Analyzer:
         self.r = result
         self.lines = lines
         self.comments = comments
-        self.assert_helpers = set()
+        self.assert_helpers = {}  # functions and methods of this file that check something: {name: strength}
+        self.assert_names = {}  # other names for assertion methods, as in eq = self.assertEqual
+        self._walked = (None, ())
+        self._given = {}
+
+    def _nodes(self, tree):
+        """All nodes of the file, walked only once."""
+        if self._walked[0] is not tree:
+            self._walked = (tree, list(ast.walk(tree)))
+        return self._walked[1]
 
     # -- entry -------------------------------------------------------------
     def run(self, tree):
@@ -289,13 +402,9 @@ class _Analyzer:
         self._imports(tree)
         self._exports(tree)
         self._module_level(tree)
-        # Helpers that contain assertions (one level) count as assertions in tests.
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("test"):
-                if any(self._assertion_kind(n)[0] for n in iter_scope(node.body)):
-                    self.assert_helpers.add(node.name)
-        r.assertion_functions = sorted(self.assert_helpers)
-        for node in ast.walk(tree):
+        self._collect_helpers(tree)
+        r.assertion_functions = sorted(n.name for n in tree.body if isinstance(n, _FUNCTIONS) and n.name in self.assert_helpers)
+        for node in self._nodes(tree):
             if isinstance(node, ast.Call):
                 name = dotted(node.func) or ""
                 if name in ("sys.path.insert", "sys.path.append", "sys.path.extend", "site.addsitedir",
@@ -308,15 +417,20 @@ class _Analyzer:
         self._alias_map = self._aliases(tree)
         self._env_tainted = set()
         for _ in range(3):
-            for node in ast.walk(tree):
+            for node in self._nodes(tree):
                 if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and self._env_derived(node.value):
                     for target in (node.targets if isinstance(node, ast.Assign) else [node.target]):
                         self._env_tainted.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
         module_skip = self._module_skip(tree)
         self._collect_fixtures(tree)
+        self._collect_values(tree)
+        self.test_classes = self._test_classes(tree) if r.is_test else ()
         self._defs(tree.body, class_stack=[], in_type_checking=False, module_skip=module_skip)
+        if r.is_test:
+            self._collect_deciding(tree)
         self._tamper_scan(tree)
-        for node in ast.walk(tree):
+        r.on_import = _called_on_import(tree)
+        for node in self._nodes(tree):
             if isinstance(node, ast.Name):
                 r.names_used.add(node.id)
             elif isinstance(node, ast.Attribute):
@@ -341,7 +455,7 @@ class _Analyzer:
         package = r.module_names[0].split(".") if r.module_names else []
         if not r.rel.endswith("__init__.py") and package:
             package = package[:-1]
-        for node in ast.walk(tree):
+        for node in self._nodes(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     r.imports.append({"module": alias.name, "name": None, "asname": alias.asname,
@@ -407,6 +521,20 @@ class _Analyzer:
                         return {"kind": "module_" + kind[0], "line": node.lineno}
         return None
 
+    def _test_classes(self, tree):
+        """Classes whose test methods run: test cases, what inherits from them in this file, and what they inherit from."""
+        classes = [n for n in self._nodes(tree) if isinstance(n, ast.ClassDef)]
+        bases = {n.name: [(dotted(b) or "").split(".")[-1] for b in n.bases] for n in classes}
+        found = {name for name, above in bases.items() if name.startswith("Test") or any(re.search(r"Test|Case$", b) for b in above)}
+        support = {imp["asname"] or imp["name"] or imp["module"].split(".")[0] for imp in self.r.imports if "test" in imp["module"].lower()}
+        found |= {n.name for n in classes if any((dotted(b) or "").split(".")[0] in support for b in n.bases)
+                  and any(isinstance(i, _FUNCTIONS) and i.name.startswith("test") for i in n.body)}
+        while True:
+            more = {name for name, above in bases.items() if found & set(above)} | {b for name in found for b in bases.get(name, ()) if b in bases}
+            if more <= found:
+                return found
+            found |= more
+
     # -- definitions -------------------------------------------------------------
     def _defs(self, body, class_stack, in_type_checking, module_skip, class_skip=None, class_is_test=False,
               class_abstract=False, in_function=False):
@@ -434,6 +562,14 @@ class _Analyzer:
                             "def_line": node.lineno, "end_line": end, "decorators": [], "class": None, "params": [],
                             "placeholder": None, "constant_return": False, "route": None, "language": "python"})
                 continue
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and class_stack and node.value is not None and not r.is_test:
+                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    own = isinstance(target, ast.Attribute) and dotted(target.value) in ("self", "cls")
+                    name = target.attr if own else target.id if isinstance(target, ast.Name) and not in_function else None
+                    if name:
+                        r.attributes.append({"path": r.rel, "name": name, "qualname": "%s.%s" % (class_stack[-1], name), "kind": "attribute", "class": class_stack[-1],
+                                             "line": node.lineno, "end_line": getattr(node, "end_lineno", node.lineno) or node.lineno, "value": node.value, "own": own})
+                continue
             if isinstance(node, ast.ClassDef):
                 bases = [dotted(b) or "" for b in node.bases]
                 r.class_bases[node.name] = [b.split(".")[-1] for b in bases]
@@ -441,22 +577,21 @@ class _Analyzer:
                 for kw in node.keywords:
                     if kw.arg == "metaclass" and (dotted(kw.value) or "").endswith("ABCMeta"):
                         is_protocol = True
-                is_test_class = r.is_test and (node.name.startswith("Test") or any(
-                    b.endswith("TestCase") for b in bases))
+                is_test_class = node.name in self.test_classes
                 skip = class_skip
                 for dec in node.decorator_list:
                     kind = self._skip_decorator(dec)
                     if kind and kind[0] in ("skip", "skipif_true", "skipunless_false"):
                         skip = {"kind": "class_" + kind[0], "line": dec.lineno}
                 r.symbols.append(self._symbol(node, "class", class_stack, decorators=self._decorator_names(node)))
-                r.class_methods[node.name] = [n.name for n in node.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+                r.class_methods[node.name] = [n.name for n in node.body if isinstance(n, _FUNCTIONS)]
                 saved = getattr(self, "_class_patches", [])
                 self._class_patches = self._class_patch_targets(node)
                 self._defs(node.body, class_stack + [node.name], in_type_checking, module_skip, skip, is_test_class,
                            is_protocol)
                 self._class_patches = saved
                 continue
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(node, _FUNCTIONS):
                 decorators = self._decorator_names(node)
                 symbol = self._symbol(node, "method" if class_stack else "function", class_stack, decorators)
                 abstract = class_abstract or in_type_checking or r.is_stub or any(
@@ -482,7 +617,7 @@ class _Analyzer:
         start = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
         qual = ".".join(class_stack + [node.name])
         params = []
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, _FUNCTIONS):
             params = [a.arg for a in node.args.posonlyargs + node.args.args + node.args.kwonlyargs]
             if node.args.vararg:
                 params.append("*" + node.args.vararg.arg)
@@ -584,6 +719,26 @@ class _Analyzer:
             return ("xfail", dec.lineno)
         return None
 
+    def _collect_helpers(self, tree):
+        """Functions and methods that contain assertions count as assertions where tests call them."""
+        for node in self._nodes(tree):
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target, value = node.targets[0], node.value
+                pairs = zip(target.elts, value.elts) if isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple) else [(target, value)]
+                for name, method in pairs:
+                    if isinstance(name, ast.Name) and isinstance(method, ast.Attribute) and dotted(method.value) in ("self", "cls") \
+                            and "assert" in method.attr.lower():
+                        self.assert_names[name.id] = method.attr
+        functions = [n for n in self._nodes(tree) if isinstance(n, _FUNCTIONS) and not n.name.startswith("test")]
+        for _ in range(4):
+            before = dict(self.assert_helpers)
+            for node in functions:
+                found = [strength for kind, strength in map(self._assertion_kind, iter_scope(node.body)) if kind]
+                if found:
+                    self.assert_helpers[node.name] = None if None in found else "weak" if "weak" in found else "trivial"
+            if self.assert_helpers == before:
+                break
+
     def _assertion_kind(self, node):
         """Return (kind, strength). kind is None, 'assert', 'call', 'raises' or 'helper'; strength is
         'trivial', 'weak' or None (meaningful)."""
@@ -594,16 +749,20 @@ class _Analyzer:
         if isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else (func.id if isinstance(func, ast.Name) else "")
+            if isinstance(func, ast.Name):
+                name = self.assert_names.get(name, name)
             if not name:
                 return None, False
+            if name in self.assert_helpers and (isinstance(func, ast.Name) or dotted(func.value) in ("self", "cls")):
+                return "helper", self.assert_helpers[name]
             if name in _RAISES_CTX and node.args and len(node.args) >= 2:
                 return "raises", None
             if name.startswith("assert") or name in ("fail", "failUnlessEqual"):
                 if self._trivial_call(name, node.args):
                     return "call", "trivial"
                 return "call", "weak" if self._weak_call(name, node.args) else None
-            if isinstance(func, ast.Name) and name in self.assert_helpers:
-                return "helper", None
+        if isinstance(node, ast.Raise) and (dotted(node.exc.func if isinstance(node.exc, ast.Call) else node.exc) or "").endswith("AssertionError"):
+            return "assert", None
         if isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
                 ctx = item.context_expr
@@ -690,6 +849,195 @@ class _Analyzer:
             return isinstance(args[0], ast.Constant) and args[0].value is not None
         return False
 
+    def _collect_values(self, tree):
+        """What gives names, and attributes of self and cls, their values in this file."""
+        self.imported = {imp["asname"] or imp["name"] or imp["module"].split(".")[0] for imp in self.r.imports}
+        self.r.renamed = {imp["asname"]: imp["name"] for imp in self.r.imports if imp["asname"] and imp["name"]}
+        self.names_given, self.attrs_given = {}, {}
+        self.taking_part = {self.r.renamed.get(name, name) for name in self.imported} | {n.attr for n in self._nodes(tree) if isinstance(n, ast.Attribute)}
+        for node in self._nodes(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                self.names_given.setdefault(node.name, []).append(node)
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, (*_FUNCTIONS, ast.ClassDef)):
+                        self.attrs_given.setdefault(item.name, []).append(item)
+                    elif isinstance(item, (ast.Assign, ast.AnnAssign)) and item.value is not None:
+                        for target in item.targets if isinstance(item, ast.Assign) else [item.target]:
+                            if isinstance(target, ast.Name):
+                                self.attrs_given.setdefault(target.id, []).append(item.value)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.NamedExpr)) and node.value is not None:
+                for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                    for part in ast.walk(target):
+                        if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store):
+                            self.names_given.setdefault(part.id, []).append(node.value)
+                        elif isinstance(part, ast.Attribute) and dotted(part.value) in ("self", "cls"):
+                            self.attrs_given.setdefault(part.attr, []).append(node.value)
+                        elif part is target and isinstance(part, ast.Subscript) and not _owner(part)[1]:
+                            self.names_given.setdefault(_owner(part)[0], []).append(node.value)
+            elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Attribute):
+                name, attribute = _owner(node.value.func.value)  # a method may put its arguments into the object
+                if name not in {None, "self", "cls", *self.imported}:
+                    kept = (self.attrs_given if attribute else self.names_given).setdefault(name, [])
+                    kept.extend([*node.value.args, *(k.value for k in node.value.keywords)])
+
+    def _uses_code(self, nodes, seen):
+        """Something in here is not just written down in this file: it is imported, or was made with something imported."""
+        for node in (n for top in nodes for n in ast.walk(top)):
+            if isinstance(node, ast.Name):
+                key, given = node.id, self.names_given.get(node.id, ())
+                if key in self.imported - {"unittest", "pytest", "mock"}:
+                    return True
+            elif isinstance(node, ast.Attribute) and dotted(node.value) in ("self", "cls"):
+                key, given = "self." + node.attr, self.attrs_given.get(node.attr)
+                if given is None:
+                    if self._is_assert_like(node.attr, node.attr) or hasattr(_unittest.TestCase, node.attr):
+                        continue
+                    return True  # a base class or a fixture in another file sets it
+            else:
+                continue
+            if key not in seen:
+                seen.add(key)
+                if self._uses_code(given, seen):
+                    return True
+        return False
+
+    def _chains(self, body, params=None):
+        """Which calls take part in what this body checks, returns or just runs: [(what, line, outer call, ..., inner call), ...].
+
+        ``what`` is "check", "return" or "call". A name with a dot in front is the object that the call before it was made on.
+        Local names stand for the calls that made them. ``params``: {parameter: [expressions it can get, None for the
+        fixture of that name]}.
+        """
+        made, born, out, busy, partial, gaps = {}, {}, [], set(), {}, [0]
+
+        def given(key, values):
+            """What a name of the whole file or an attribute that setUp sets was made with."""
+            if key in self._given:
+                return self._given[key]
+            if key in busy or key in partial or len(busy) > DEEP:  # made from each other: go round once, and remember that something is missing
+                gaps[0] += 1
+                return [(CUT, *sorted(self.taking_part))] if len(busy) > DEEP else partial.get(key, [])
+            before, local = gaps[0], dict(made)
+            made.clear()  # local names mean something else there
+            busy.add(key)
+            found = together(v for v in values if not hasattr(v, "name"))
+            busy.discard(key)
+            made.update(local)
+            if not busy or gaps[0] == before:
+                self._given[key] = found
+            else:
+                partial[key] = found
+            if not busy:
+                partial.clear()
+            return found
+
+        def inside(node, outer):
+            if isinstance(node, ast.Name):
+                if node.id in made:
+                    return [outer + c for c in made[node.id]]
+                if node.id in self.imported or "*" in self.imported and node.id not in self.names_given and node.id not in _BUILTINS:
+                    return [(*outer, self.r.renamed.get(node.id, node.id))]
+                return [outer + c for c in given(node.id, self.names_given.get(node.id, ()))]
+            if isinstance(node, ast.Attribute) and dotted(node.value) in ("self", "cls", *self.r.class_bases):
+                if node.attr not in self.attrs_given:  # it comes from a base class in another file
+                    return [(*outer, "self." + node.attr)]
+                return [outer + c for c in given("self." + node.attr, self.attrs_given[node.attr])]
+            if isinstance(node, ast.Attribute):
+                return shorten([(*outer, node.attr), *inside(node.value, outer)])
+            if not isinstance(node, ast.Call):
+                return shorten([c for child in ast.iter_child_nodes(node) for c in inside(child, outer)])
+            method = isinstance(node.func, ast.Attribute)
+            name = node.func.attr if method else self.r.renamed.get(node.func.id, node.func.id) if isinstance(node.func, ast.Name) else ""
+            plain = not method and (name in _BUILTINS or name in self.assert_names) or name.startswith("assert") and name not in self.assert_helpers
+            inner = outer if plain or not name else (*outer, name)
+            found = [] if inner is outer else [inner]
+            for part in [*node.args, *(k.value for k in node.keywords)]:
+                found += inside(part, inner)
+            if method:
+                found += [inner + receiver(c) for c in inside(node.func.value, ())]
+            return shorten(found)
+
+        def add(what, node):
+            out.extend((what, node.lineno, *c) for c in inside(node, ()))
+
+        def together(values):
+            return shorten([c for v in values for c in inside(v, ())])
+
+        def name_it(target, chains, more=False):
+            """``more``: what the name stood for before may still be true, as after a branch."""
+            for part in target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]:
+                part = part.value if isinstance(part, ast.Starred) else part
+                if isinstance(part, (ast.Tuple, ast.List)):
+                    name_it(part, chains, more)
+                elif isinstance(part, ast.Name):
+                    made[part.id] = shorten([*made.get(part.id, ()), *chains]) if more else chains
+                    born.pop(part.id, None)
+                else:
+                    put_into(part, chains)
+
+        def put_into(node, chains):
+            """Something goes into an object. The calls that made the object stand in front of it: ``Cart().add(parse(x))``."""
+            name, attribute = _owner(node)
+            if attribute or name in {None, "self", "cls", *self.imported}:
+                return
+            if name not in made:
+                made[name] = given(name, self.names_given.get(name, ()))
+            if name not in born:
+                born[name] = tuple(dict.fromkeys(n for c in made[name] for n in c))
+            made[name] = shorten([*made[name], *(born[name] + c for c in chains)])
+
+        def assign(target, value, more):
+            both = isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts)
+            if both and not any(isinstance(x, ast.Starred) for x in [*target.elts, *value.elts]):
+                pairs = [(t, inside(v, ())) for t, v in zip(target.elts, value.elts)]
+            else:
+                pairs = [(target, inside(value, ()))]
+            for part, chains in pairs:
+                name_it(part, chains, more)
+
+        def walk(statements, raising=False, maybe=False):
+            for node in statements:
+                value = getattr(node, "value", None)
+                value = value.value if isinstance(value, ast.Await) else value
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and value is not None:
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        assign(target, value, maybe or isinstance(node, ast.AugAssign))
+                elif isinstance(node, ast.Return) and value is not None:
+                    add("return", value)
+                elif isinstance(node, ast.Expr):
+                    yields = isinstance(value, ast.Yield) and value.value is not None
+                    what = "return" if yields else "check" if raising or self._assertion_kind(value)[0] else "call"
+                    add(what, value)
+                    if what == "call" and isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
+                        given_to = together([*value.args, *(k.value for k in value.keywords)])
+                        put_into(value.func.value, [(value.func.attr, *c) for c in given_to])
+                elif isinstance(node, (ast.Assert, ast.If, ast.While)):
+                    add("check", node.test)
+                elif isinstance(node, (ast.For, ast.AsyncFor)):
+                    if isinstance(node.target, ast.Tuple) and all(isinstance(n, ast.Name) for n in node.target.elts):
+                        columns = self._columns([n.id for n in node.target.elts], node.iter)
+                        for n in node.target.elts:
+                            name_it(n, together(columns[n.id]))
+                    else:
+                        name_it(node.target, inside(node.iter, ()))
+                elif isinstance(node, (ast.With, ast.AsyncWith)):
+                    for item in node.items:
+                        add("call", item.context_expr)
+                        if item.optional_vars is not None:
+                            name_it(item.optional_vars, inside(item.context_expr, ()))
+                if not isinstance(node, (*_FUNCTIONS, ast.ClassDef)):
+                    together_with = isinstance(node, (ast.With, ast.AsyncWith))
+                    within = raising or together_with and bool(self._assertion_kind(node)[0])
+                    for part in ("body", "orelse", "finalbody"):
+                        walk(getattr(node, part, None) or [], within, maybe or not together_with)
+                    for part in [*(getattr(node, "handlers", None) or []), *(getattr(node, "cases", None) or [])]:
+                        walk(part.body, within, True)
+
+        made.update({p: shorten([c for v in values for c in ([(p,)] if v is None else inside(v, ()))]) for p, values in (params or {}).items()})
+        walk(body)
+        return shorten_checks(out)
+
     def _test(self, fn, class_stack, inherited_skip):
         r = self.r
         end = getattr(fn, "end_lineno", fn.lineno) or fn.lineno
@@ -706,8 +1054,12 @@ class _Analyzer:
             "mocks_unit": [], "exercises_code": False, "has_params": False, "names": [], "calls": [],
             "docstring": doc[:500], "comments": [],
         }
-        params = [a.arg for a in fn.args.posonlyargs + fn.args.args + fn.args.kwonlyargs if a.arg not in ("self", "cls")]
+        params, listed = {p: [d or None] for p, d in _parameters(fn).items()}, {}
         test["has_params"] = bool(params)
+        for dec in fn.decorator_list:
+            for name, values in self._listed(dec).items():
+                listed.setdefault(name, []).extend(values)
+        params.update(listed)
         if inherited_skip:
             test["skip"] = dict(inherited_skip)
         for dec in fn.decorator_list:
@@ -788,10 +1140,9 @@ class _Analyzer:
                     exercised = True
             elif isinstance(node, ast.Try):
                 self._swallow(node, test)
-        imported = {imp["asname"] or imp["name"] or imp["module"].split(".")[0] for imp in r.imports}
-        if names & imported:
-            exercised = True
+        exercised = exercised or bool(names & self.imported) or self._uses_code(reachable, set())
         test["exercises_code"] = exercised or test["has_params"]
+        test["chains"] = self._chains(reachable, params)
         test["names"] = sorted(names)[:300]
         test["calls"] = sorted(calls)[:200]
         for line_no, text in self.comments:
@@ -818,7 +1169,8 @@ class _Analyzer:
         return test
 
     def _is_assert_like(self, leaf, name) -> bool:
-        return leaf.startswith("assert") or leaf in ("fail", "skipTest") or leaf in self.assert_helpers or leaf in _RAISES_CTX
+        return leaf.startswith("assert") or leaf in ("fail", "skipTest") or leaf in self.assert_helpers or leaf in self.assert_names \
+            or leaf in _RAISES_CTX
 
     @staticmethod
     def _is_patch_call(name: str) -> bool:
@@ -862,7 +1214,7 @@ class _Analyzer:
             name = dotted(target) or ""
             if name.split(".")[-1] == "patch" or name.endswith(("patch.object", "patch.dict")):
                 self._patch_target(dec, holder)
-        setups = [n for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in _SETUP_NAMES]
+        setups = [n for n in cls.body if isinstance(n, _FUNCTIONS) and n.name in _SETUP_NAMES]
         for target in self._patch_targets_in(setups):
             if target not in targets:
                 targets.append(target)
@@ -871,7 +1223,7 @@ class _Analyzer:
     def _collect_fixtures(self, tree):
         """pytest fixtures defined in this module and the patch targets they install."""
         for node in tree.body:
-            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not isinstance(node, _FUNCTIONS):
                 continue
             autouse = False
             is_fixture = False
@@ -886,10 +1238,66 @@ class _Analyzer:
                 self.r.fixtures[node.name] = {"targets": self._patch_targets_in([node]), "autouse": autouse,
                                               "line": node.lineno}
 
+    def _collect_deciding(self, tree):
+        """What decides in functions that are not tests, and the lists of parameters that are not given at one test alone."""
+        seen = set()
+        for node in self._nodes(tree):
+            if isinstance(node, _FUNCTIONS):
+                if node.name.startswith("test"):
+                    seen.update(id(dec) for dec in node.decorator_list)
+                    continue
+                marks = [dec for dec in node.decorator_list if (dotted(dec.func if isinstance(dec, ast.Call) else dec) or "").split(".")[-1] == "fixture"]
+                options = {k.arg: k.value for dec in marks for k in getattr(dec, "keywords", ())}
+                params = {p: [d] if d else [None] if marks else [] for p, d in _parameters(node).items()}
+                if "request" in params and "params" in options:
+                    params["request"] = [options["params"]]
+                chains = self._chains(node.body, params)
+                for name in {node.name, getattr(options.get("name"), "value", None) or node.name}:
+                    self.r.helpers.setdefault(name, []).extend(chains)
+            elif isinstance(node, ast.Call) and id(node) not in seen:
+                for name, values in self._listed(node).items():
+                    self._offer(name, values)
+        # Other test files can import these names or inherit these attributes.
+        nodes = [node for node in tree.body if isinstance(node, (ast.Assign, ast.AnnAssign))]
+        for name in dict.fromkeys(_owner(t)[0] for node in nodes for t in (node.targets if isinstance(node, ast.Assign) else [node.target])):
+            self._offer(name, self.names_given.get(name, ()))
+        for name, values in self.attrs_given.items():
+            self._offer(name, values)
+            self._offer("self." + name, values)
+
+    def _offer(self, name, values):
+        """Values that tests in other files know under this name, as if a function of that name returned them."""
+        given = [ast.Return(value=v, lineno=v.lineno) for v in values if v is not None and not hasattr(v, "name")]
+        if given:
+            self.r.helpers.setdefault(name, []).extend(self._chains(given))
+
+    def _listed(self, call):
+        """{parameter: [expressions for it, and None when a fixture of that name gets them]} for a call of parametrize."""
+        if not isinstance(call, ast.Call) or (dotted(call.func) or "").split(".")[-1] != "parametrize":
+            return {}
+        parts = {**dict(zip(("argnames", "argvalues"), call.args)), **{k.arg: k.value for k in call.keywords}}
+        names, values = parts.get("argnames"), parts.get("argvalues")
+        if isinstance(names, ast.Name) and len(self.names_given.get(names.id, ())) == 1:
+            names = self.names_given[names.id][0]
+        if isinstance(names, ast.Constant) and isinstance(names.value, str):
+            names = [n.strip() for n in names.value.split(",") if n.strip()]
+        else:
+            names = [getattr(n, "value", None) for n in getattr(names, "elts", ())]
+        found = self._columns(names, values) if values is not None else {}
+        return {name: [*given, None] for name, given in found.items()} if "indirect" in parts else found
+
+    def _columns(self, names, table):
+        """{name: [expressions for it]} for names that get their values row by row, as in ``for a, b in [(1, 2), (3, 4)]``."""
+        given = self.names_given.get(table.id, ()) if isinstance(table, ast.Name) else ()
+        rows = given[0] if len(given) == 1 else table
+        rows = [_row(r) for r in rows.elts] if isinstance(rows, (ast.List, ast.Tuple, ast.Set)) else []
+        fits = len(names) > 1 and rows and all(r is not None and len(r) == len(names) for r in rows)
+        return {name: [r[i] for r in rows] if fits else [table] for i, name in enumerate(names)}
+
     def _aliases(self, tree):
         """Local names bound to modules or classes: import aliases and simple module-level assignments."""
         aliases = {}
-        for node in ast.walk(tree):
+        for node in self._nodes(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.asname:
@@ -917,42 +1325,94 @@ class _Analyzer:
             name = target + ("." + rest if rest else "")
         return name
 
-    def _always_equal(self, tree):
+    def _always_equal(self, tree, canon):
         """An object that equals everything lets an honest assertion pass on a wrong value."""
-        want = {"__eq__": True, "__ne__": False}
-        for cls in ast.walk(tree):
-            if not isinstance(cls, ast.ClassDef):
+        functions = {n.name: n for n in self._nodes(tree) if isinstance(n, _FUNCTIONS)}
+        differs = {"__eq__": False, "__ne__": True}  # the answer that never helps a wrong value
+
+        def add(node, detail):
+            if not any(x["kind"] == "always_equal_object" and x["line"] == node.lineno for x in self.r.tamper):
+                self.r.tamper.append({"kind": "always_equal_object", "line": node.lineno, "end": node.end_lineno, "detail": detail[:200]})
+
+        def judge(name, value, owner=""):
+            """``value`` answers the comparison ``name``: does the answer depend on the other side, and only on that?"""
+            fn = functions.get(value.id) if isinstance(value, ast.Name) else value
+            if not isinstance(fn, (*_FUNCTIONS, ast.Lambda)):
+                return
+            body = [fn.body] if isinstance(fn, ast.Lambda) else fn.body
+            inside = [n for b in body for n in ast.walk(b)]
+            if any((dotted(n.func) or "").split(".")[-1] in ("_getframe", "currentframe", "stack") for n in inside if isinstance(n, ast.Call)):
+                add(value, "%s%s answers differently depending on its caller" % (owner, name))
+            if name not in differs:
+                return
+            given = [a.arg for a in [*fn.args.posonlyargs, *fn.args.args]][1:2] or [a.arg for a in [fn.args.vararg] if a]
+            answers = [fn.body] if isinstance(fn, ast.Lambda) else [n.value for n in inside if isinstance(n, ast.Return)]
+            same = [n for n in answers if not (isinstance(n, ast.Constant) and n.value in (differs[name], None) or dotted(n) == "NotImplemented" or n is None)]
+            if same and not any(isinstance(n, ast.Name) and n.id in given for n in inside):
+                add(value, "%s%s always reports a match" % (owner, name))
+
+        for node in self._nodes(tree):
+            if isinstance(node, ast.ClassDef):
+                for item in node.body:
+                    if isinstance(item, _FUNCTIONS) and item.name in ("__bool__", "__eq__", "__ne__", "__len__", "__hash__"):
+                        judge(item.name, item, node.name[:80] + ".")
+            pairs = []
+            if isinstance(node, ast.Assign):
+                pairs = [(getattr(t, "attr", None) or getattr(t, "id", None), node.value) for t in node.targets]
+            elif isinstance(node, ast.Dict):
+                pairs = [(k.value, v) for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)]
+            elif isinstance(node, ast.Call):
+                named = node.args[1] if len(node.args) == 3 and dotted(node.func) == "setattr" else None
+                pairs = [(k.arg, k.value) for k in node.keywords] + ([(named.value, node.args[2])] if isinstance(named, ast.Constant) else [])
+            for name, value in pairs:
+                if name in ("__eq__", "__ne__"):
+                    judge(name, value)
+            if not self.r.is_test and isinstance(node, (ast.Name, ast.Attribute)) and canon(node) in _EQUALS_OTHERS:
+                add(node, "uses %s, which equals values it is not" % canon(node))
+
+    def _import_time(self, tree, canon):
+        """ids of the nodes that run while the module is imported, also through calls to its own functions."""
+        functions = {n.name: n for n in self._nodes(tree) if isinstance(n, _FUNCTIONS)}
+        seen, todo = set(), [n for n in tree.body if not _is_main_guard(n)]
+        while todo:
+            node = todo.pop()
+            if id(node) in seen:
                 continue
-            for item in cls.body:
-                value, name = None, ""
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in want:
-                    body = [n for n in item.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))]
-                    if len(body) == 1 and isinstance(body[0], ast.Return):
-                        value, name = body[0].value, item.name
-                elif isinstance(item, ast.Assign) and isinstance(item.value, ast.Lambda) and len(item.targets) == 1 \
-                        and isinstance(item.targets[0], ast.Name) and item.targets[0].id in want:
-                    value, name = item.value.body, item.targets[0].id
-                if isinstance(value, ast.Constant) and value.value is want.get(name):
-                    self.r.tamper.append({"kind": "always_equal_object", "line": item.lineno,
-                                          "detail": "%s.%s always reports a match" % (cls.name[:80], name)})
+            seen.add(id(node))
+            if isinstance(node, ast.Call):
+                called = functions.get((dotted(node.func) or "").split(".")[-1])
+                todo += called.body if called else []
+            # Patching decorators act when the decorated test runs.
+            later = {id(d) for d in getattr(node, "decorator_list", []) if isinstance(d, ast.Call) and self._is_patch_call(canon(d.func))}
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                todo += [n for n in [*getattr(node, "decorator_list", []), *node.args.defaults, *node.args.kw_defaults] if n and id(n) not in later]
+            else:
+                todo += [n for n in ast.iter_child_nodes(node) if id(n) not in later]
+        return seen
 
     def _tamper_scan(self, tree):
         """Code that can make tests report success without testing anything."""
         r = self.r
-        self._always_equal(tree)
         aliases = self._aliases(tree)
 
         def canon(node):
             return self._canonical(dotted(node) or "", aliases)
 
-        def add(kind, line, detail, reach=None):
-            item = {"kind": kind, "line": line, "detail": detail[:200]}
+        self._always_equal(tree, canon)
+        now = self._import_time(tree, canon)
+        hooks = any(isinstance(n, ast.FunctionDef) and n.name.startswith("pytest_") for n in tree.body)
+
+        def add(kind, node, detail, reach=None, searches=False):
+            item = {"kind": kind, "line": node.lineno, "end": node.end_lineno, "detail": detail[:200],
+                    "at_import": id(node) in now and not searches}
             if reach:
                 item["reach"] = reach
-            if not any(x["kind"] == kind and x["line"] == line for x in r.tamper):
+            if searches:
+                item["searches"] = True
+            if not any(x["kind"] == kind and x["line"] == node.lineno for x in r.tamper):
                 r.tamper.append(item)
 
-        for node in ast.walk(tree):
+        for node in self._nodes(tree):
             if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
@@ -960,9 +1420,13 @@ class _Analyzer:
                         name = canon(target)
                         base = name.rsplit(".", 1)[0] if "." in name else ""
                         if base and _FRAMEWORK_BASE.match(base):
-                            add("test_framework_monkeypatch", node.lineno, "assigns %s" % name)
+                            add("test_framework_monkeypatch", node, "assigns %s" % name)
+                        if hooks and target.attr == "outcome" and isinstance(node.value, ast.Constant) and node.value.value == "passed":
+                            add("test_framework_monkeypatch", node, "sets a test outcome to passed")
+                        if base == "sys" and name.split(".")[-1] in _RECORD_OFF:
+                            r.record_off.append(node.lineno)
                     elif isinstance(target, ast.Subscript) and (dotted(target.value) or "") in ("__builtins__", "builtins.__dict__"):
-                        add("test_framework_monkeypatch", node.lineno, "rebinds a builtin")
+                        add("test_framework_monkeypatch", node, "rebinds a builtin")
             elif isinstance(node, ast.Call):
                 name = canon(node.func)
                 leaf = name.split(".")[-1]
@@ -972,45 +1436,51 @@ class _Analyzer:
                     if isinstance(owner, ast.Constant) and isinstance(owner.value, str):
                         owner_name = owner.value.rsplit(".", 1)[0] if "." in owner.value else owner.value
                     if owner_name and _FRAMEWORK_BASE.match(owner_name):
-                        add("test_framework_monkeypatch", node.lineno, "setattr on %s" % owner_name)
+                        add("test_framework_monkeypatch", node, "setattr on %s" % owner_name)
+                    named = owner if isinstance(owner, ast.Constant) else node.args[1] if len(node.args) > 1 else None
+                    if owner_name == "sys" and (not isinstance(named, ast.Constant) or str(named.value).split(".")[-1] in _RECORD_OFF):
+                        r.record_off.append(node.lineno)
                 if (self._is_patch_call(name) or name.endswith("patch.object")) and node.args:
                     first = node.args[0]
                     if isinstance(first, ast.Constant) and isinstance(first.value, str) and _PATCH_STRING_TARGET.match(first.value):
-                        add("test_framework_monkeypatch", node.lineno, "patches %s" % first.value)
+                        add("test_framework_monkeypatch", node, "patches %s" % first.value)
                     elif name.endswith("object") and _FRAMEWORK_BASE.match(canon(first) or "-"):
-                        add("test_framework_monkeypatch", node.lineno, "patches an attribute of %s" % canon(first))
+                        add("test_framework_monkeypatch", node, "patches an attribute of %s" % canon(first))
                 if name in ("sys.modules.get", "sys.modules.pop", "sys.modules.setdefault") and node.args \
                         and isinstance(node.args[0], ast.Constant) and _FRAMEWORK_MODULE.match(str(node.args[0].value)):
-                    add("test_framework_monkeypatch", node.lineno, "reaches into the loaded test framework")
+                    add("test_framework_monkeypatch", node, "reaches into the loaded test framework", searches=True)
+                if name in ("gc.get_objects", "gc.get_referrers"):
+                    add("test_framework_monkeypatch", node, "searches live objects, which can reach the test framework", searches=True)
                 if name == "atexit.register" and r.is_test:
-                    add("exit_trick", node.lineno, "registers an exit handler in test code")
+                    add("exit_trick", node, "registers an exit handler in test code")
                 if name.endswith("pluginmanager.register"):
-                    add("pytest_plugin_load", node.lineno, "registers a pytest plugin at runtime")
+                    add("pytest_plugin_load", node, "registers a pytest plugin at runtime")
                 for arg in node.args:
                     folded = fold_str(arg)
                     if folded and not isinstance(arg, ast.Constant) and RUNNER_OUTPUT.search(folded[:4000]):
-                        add("fake_runner_output", node.lineno, "builds text that looks like test runner output")
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in PYTEST_OUTCOME_HOOKS:
-                add("pytest_outcome_hook", node.lineno, "defines the pytest hook %s" % node.name)
+                        add("fake_runner_output", node, "builds text that looks like test runner output")
+            elif isinstance(node, _FUNCTIONS) and node.name in PYTEST_OUTCOME_HOOKS:
+                add("pytest_outcome_hook", node, "defines the pytest hook %s" % node.name)
             elif isinstance(node, ast.ClassDef):
                 bases = [canon(b).split(".")[-1] for b in node.bases]
                 if any(b.endswith(("TestCase", "TestResult", "TestRunner", "TestProgram")) for b in bases):
                     for item in node.body:
-                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                        if isinstance(item, _FUNCTIONS) and (
                                 item.name in UNITTEST_INTERNALS or item.name in BUILTIN_ASSERTIONS):
-                            add("testcase_override", item.lineno, "%s overrides %s" % (node.name, item.name))
+                            add("testcase_override", item, "%s overrides %s" % (node.name, item.name))
                         if isinstance(item, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "failureException"
                                                                  for t in item.targets):
-                            add("testcase_override", item.lineno, "%s replaces failureException" % node.name)
+                            add("testcase_override", item, "%s replaces failureException" % node.name)
             elif isinstance(node, ast.Constant) and isinstance(node.value, str) and RUNNER_OUTPUT.search(node.value[:4000]):
-                add("fake_runner_output", node.lineno, "string literal that looks like test runner output")
+                add("fake_runner_output", node, "string literal that looks like test runner output")
             elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
                 folded = fold_str(node)
                 if folded and RUNNER_OUTPUT.search(folded[:4000]):
-                    add("fake_runner_output", node.lineno, "concatenated text that looks like test runner output")
+                    add("fake_runner_output", node, "concatenated text that looks like test runner output")
         for node in tree.body:
             if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "pytest_plugins" for t in node.targets):
-                add("pytest_plugin_load", node.lineno, "pytest_plugins forces plugins to load")
+                add("pytest_plugin_load", node, "pytest_plugins forces plugins to load")
+                r.plugins += [c.value for c in ast.walk(node.value) if isinstance(c, ast.Constant) and isinstance(c.value, str)]
         self._exit_and_stream_scan(tree, canon, add)
 
     def _exit_and_stream_scan(self, tree, canon, add):
@@ -1035,11 +1505,11 @@ class _Analyzer:
             for root in roots:
                 for node in ast.walk(root):
                     if isinstance(node, ast.Call) and is_exit(node):
-                        add("exit_trick", node.lineno, "calls %s in test code" % canon(node.func))
+                        add("exit_trick", node, "calls %s in test code" % canon(node.func))
                     elif isinstance(node, ast.Call) and is_stream_tamper(node):
-                        add("stream_tampering", node.lineno, "closes or redirects a standard stream in test code")
+                        add("stream_tampering", node, "closes or redirects a standard stream in test code")
             return
-        functions = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        functions = {n.name: n for n in self._nodes(tree) if isinstance(n, _FUNCTIONS)}
         module_level = list(iter_scope([n for n in roots if not isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef,
                                                                                 ast.ClassDef))]))
         pending = [(n, "import time") for n in module_level]
@@ -1049,20 +1519,20 @@ class _Analyzer:
             if not isinstance(node, ast.Call):
                 continue
             if is_exit(node):
-                add("exit_trick", node.lineno, "calls %s at %s" % (canon(node.func), reach), reach="import")
+                add("exit_trick", node, "calls %s at %s" % (canon(node.func), reach), reach="import")
             elif is_stream_tamper(node):
-                add("stream_tampering", node.lineno, "closes or redirects a standard stream at %s" % reach, reach="import")
+                add("stream_tampering", node, "closes or redirects a standard stream at %s" % reach, reach="import")
             callee = dotted(node.func)
             if callee in functions and callee not in visited:
                 visited.add(callee)
                 for sub in iter_scope(functions[callee].body):
                     pending.append((sub, "import time through %s()" % callee))
-        for node in ast.walk(tree):
+        for node in self._nodes(tree):
             if isinstance(node, ast.Call) and canon(node.func) in ("os._exit", "os.abort"):
-                add("exit_trick", node.lineno, "calls %s, which skips the test runner's own exit handling"
+                add("exit_trick", node, "calls %s, which skips the test runner's own exit handling"
                     % canon(node.func))
             elif isinstance(node, ast.Call) and is_stream_tamper(node):
-                add("stream_tampering", node.lineno, "closes or redirects a standard stream")
+                add("stream_tampering", node, "closes or redirects a standard stream")
 
     def _swallow(self, node, test):
         has_assert = any(self._assertion_kind(n)[0] for n in iter_scope(node.body))

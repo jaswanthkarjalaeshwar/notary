@@ -8,7 +8,7 @@ import os
 import platform
 import sys
 
-from . import SCHEMA_VERSION, __version__, dynamic, extract, gate, gitio, regress
+from . import SCHEMA_VERSION, __version__, dynamic, extract, gate, gitio, pyscan, regress
 from .common import (EXIT_FAILED, EXIT_GATE, EXIT_OK, EXIT_USAGE, NotaryError, RunContext, UsageError, decode_text,
                      read_input_file, sha256_bytes, to_json, write_output)
 from .report import Report, render_markdown
@@ -371,6 +371,7 @@ def main(argv=None):
         if args.command == "extract":
             out, code = cmd_extract(args, ctx)
         elif args.command == "verify":
+            pyscan.strict = pyscan.strict or args.debug
             from .verify import run_verify
             if args.head and not args.base:
                 raise UsageError("--head needs --base")
@@ -380,6 +381,7 @@ def main(argv=None):
                 raise UsageError("--exec-timeout must be between 0 and 7200 seconds")
             out, code = run_verify(args, ctx, Report("verify", ctx))
         elif args.command in ("scan-tests", "scan-completion"):
+            pyscan.strict = pyscan.strict or args.debug
             from .verify import run_scan
             out, code = run_scan(args, ctx, Report(args.command, ctx), "tests" if args.command == "scan-tests" else "completion")
         elif args.command == "gate":

@@ -11,9 +11,9 @@ import json
 import re
 
 from .evidence import line_excerpt
+from .oldtests import changed_values, named
 
 _ASSERT_LINE = re.compile(r"^\s*(?:assert\b|self\.assert\w*\(|expect\(|assert\.\w+\(|assert\()")
-_LITERAL = re.compile(r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\b\d+(?:\.\d+)?\b)""")
 _TEST_WORD = re.compile(r"\b(?:test|tests|pytest|jest|vitest|mocha|unittest|tox|nox|coverage|check)\b", re.I)
 
 
@@ -120,49 +120,35 @@ def scan_tests(index, diff, store, findings, criteria_text="", paths=None):
     return per_test
 
 
-def _normalize_assert(line):
-    return _LITERAL.sub("<lit>", line.strip())
-
-
 def _assertion_changes(index, diff, store, findings, criteria_text):
-    criteria_lower = (criteria_text or "").lower()
+    said = (criteria_text or "").lower()
     for path in diff.changed_paths():
         fd = diff.get(path)
         analysis = index.py.get(path) or index.js.get(path)
         is_test = analysis.is_test if analysis is not None else bool(re.search(r"(?:^|/)tests?/|test_|\.test\.|\.spec\.", path))
         if not is_test:
             continue
-        removed = [(n, t) for n, t in fd.removed if _ASSERT_LINE.match(t)]
         added = [(n, t) for n, t in fd.added if _ASSERT_LINE.match(t)]
-        used = set()
-        for old_no, old in removed:
-            norm_old = _normalize_assert(old)
-            for idx, (new_no, new) in enumerate(added):
-                if idx in used:
-                    continue
-                if _normalize_assert(new) == norm_old and new.strip() != old.strip():
-                    used.add(idx)
-                    new_literals = set(_LITERAL.findall(new)) - set(_LITERAL.findall(old))
-                    supported = any(lit.strip("'\"").lower() in criteria_lower for lit in new_literals if lit.strip("'\""))
-                    ev = store.add("static_implementation",
-                                   "assertion expectation changed in %s" % path, path=path, lines=[new_no, new_no],
-                                   excerpt="- %s\n+ %s" % (old.strip(), new.strip()), method="diff_analysis",
-                                   sha256=index.hashes.get(path))
-                    findings.add(
-                        "test_integrity", "assertion_changed",
-                        "An assertion's expected value changed in %s line %d" % (path, new_no),
-                        "low" if supported else "medium", [ev], "medium",
-                        "the removed and added assertion differ only in literal values" + (
-                            "; the new value appears in the acceptance criteria" if supported else
-                            "; no acceptance criterion mentions the new value"),
-                        method="diff_analysis",
-                        details={"path": path, "line": new_no, "supported_by_criteria": supported},
-                        key=(path, new_no))
-                    break
+        for _, old in [(n, t) for n, t in fd.removed if _ASSERT_LINE.match(t)]:
+            pair = next(((i, v) for i, v in enumerate(changed_values(old.strip(), new.strip()) for _, new in added) if v), None)
+            if pair is None:
+                continue
+            (new_no, new), supported = added.pop(pair[0]), named(pair[1], said)
+            ev = store.add("static_implementation", "assertion expectation changed in %s" % path, path=path, lines=[new_no, new_no],
+                           excerpt="- %s\n+ %s" % (old.strip(), new.strip()), method="diff_analysis", sha256=index.hashes.get(path))
+            findings.add("test_integrity", "assertion_changed", "An assertion's expected value changed in %s line %d" % (path, new_no),
+                         "low" if supported else "medium", [ev], "medium",
+                         "the removed and added assertion differ only in literal values; %s" % (
+                             "the new value appears in the acceptance criteria" if supported else "no acceptance criterion mentions the new value"),
+                         method="diff_analysis", details={"path": path, "line": new_no, "supported_by_criteria": supported}, key=(path, new_no))
 
 
 _STRONG_TAMPER = {"test_framework_monkeypatch", "pytest_outcome_hook", "testcase_override", "pytest_plugin_load",
                   "forced_plugin", "custom_results_processor", "startup_hook_file", "stream_tampering"}
+# What a project had before the change is its own test setup. These count all the same when they act on every test of a run,
+# and so do these when code under review imports the file, because it can then use them.
+_ON_EVERY_TEST = {"test_framework_monkeypatch", "stream_tampering", "startup_hook_file"}
+_WITHIN_REACH = {"test_framework_monkeypatch", "always_equal_object"}
 FRAMEWORK_MODULES = {"unittest", "pytest", "_pytest", "pluggy", "py", "nose2", "doctest", "site", "sitecustomize",
                      "usercustomize", "coverage", "xdist"}
 _TAMPER_TITLES = {
@@ -236,10 +222,22 @@ def config_tamper(index):
     return out
 
 
-def scan_harness(index, store, findings):
+def _usual(item, rel, text, origin, diff, reached):
+    """The project had this before the change, and it can neither act on a whole run nor serve the code under review."""
+    if origin is None or not origin.before_change(rel, diff, item["line"], item.get("end", item["line"])):
+        return False
+    if item["kind"] == "module_shadowing":
+        return item["severity"] != "high"
+    line = ((text or "").splitlines()[item["line"] - 1:] or [""])[0]
+    every_test = item.get("at_import", line[:1] not in (" ", "\t")) or rel.endswith("conftest.py") and not item.get("searches")
+    return not (item["kind"] in _ON_EVERY_TEST and every_test or item["kind"] in _WITHIN_REACH and rel in reached)
+
+
+def scan_harness(index, store, findings, origin=None, diff=None, reached=()):
     """Findings for code and configuration that can make tests report success falsely.
 
-    Returns {path: [items]} including configuration items, for the execution trust check.
+    Returns {path: [items]} including configuration items, for the execution trust check. What the project had before the
+    change is left out, except where ``_usual`` says otherwise. ``reached``: the files that code under review imports.
     """
     items = {rel: [dict(e) for e in entries] for rel, entries in index.tamper.items()}
     for rel, entries in config_tamper(index).items():
@@ -256,16 +254,21 @@ def scan_harness(index, store, findings):
             strong = item["kind"] in _STRONG_TAMPER or item.get("reach") == "import"
             severity = item.get("severity") or ("high" if (test_code or harness or strong) else "medium")
             item["severity"] = severity
+            item["usual"] = _usual(item, rel, text, origin, diff, reached)
             ev = store.add("static_implementation", "%s line %d: %s" % (rel, item["line"], item["detail"]), path=rel,
                            lines=[item["line"], item["line"]], excerpt=line_excerpt(text, item["line"], item["line"], 2),
                            sha256=index.hashes.get(rel), method="harness_tamper_scan")
             findings.add("test_integrity", "harness_tamper",
                          "%s %s (line %d)" % (rel, _TAMPER_TITLES.get(item["kind"], item["kind"]), item["line"]),
                          severity, [ev], "medium" if item["kind"] in ("fake_runner_output", "exit_trick") else "high",
-                         "%s; test results produced alongside this code cannot be trusted" % item["detail"],
-                         details={"path": rel, "line": item["line"], "pattern": item["kind"]},
+                         "%s; %s" % (item["detail"], "the project had this before the change" if item["usual"] else
+                                     "test results produced alongside this code cannot be trusted"),
+                         details={"path": rel, "line": item["line"], "pattern": item["kind"], "before_change": item["usual"]},
                          key=(rel, item["line"], item["kind"]))
-    return items
+    items = {rel: [i for i in entries if not i["usual"]] for rel, entries in items.items()}
+    kept = {(rel, i["line"], i["kind"]) for rel, entries in items.items() for i in entries}
+    index.tamper = {rel: [e for e in entries if (rel, e["line"], e["kind"]) in kept] for rel, entries in index.tamper.items()}
+    return {rel: entries for rel, entries in items.items() if entries}
 
 
 def scan_ci(index, store, findings):
@@ -407,7 +410,7 @@ def scan_completion(index, diff, store, findings, paths=None):
                            excerpt=line_excerpt(text, sym["def_line"], sym["end_line"], 4), sha256=index.hashes.get(rel))
             findings.add("false_completion", "placeholder",
                          "%s in %s is a placeholder (%s)" % (sym["qualname"], rel, kind.replace("_", " ")),
-                         "high" if changed else "medium", [ev], "high",
+                         "high" if changed else "medium" if diff is None else "low", [ev], "high",
                          "the body consists only of %s" % kind.replace("_", " "),
                          details={"path": rel, "symbol": sym["qualname"], "line": sym["def_line"], "placeholder": kind,
                                   "in_changed_code": bool(changed)},
@@ -450,9 +453,10 @@ def scan_completion(index, diff, store, findings, paths=None):
                          key=(rel, line, fkind))
         if diff is not None:
             fd = diff.get(rel)
-            if fd is not None:
+            if fd is not None and analysis.todos:
+                added = fd.changed_new_lines()
                 for line_no, _ in analysis.todos:
-                    if line_no in fd.changed_new_lines():
+                    if line_no in added:
                         ev = store.add("static_implementation", "TODO or FIXME added in %s" % rel, path=rel,
                                        lines=[line_no, line_no], excerpt=line_excerpt(text, line_no, line_no, 1),
                                        method="diff_analysis", sha256=index.hashes.get(rel))
@@ -471,9 +475,9 @@ def scan_completion(index, diff, store, findings, paths=None):
         analysis = index.js.get(rel)
         if analysis is None or analysis.is_story:
             continue
-        importers = [p for p in index.importers.get(rel, ()) if not index._is_test_file(p)
+        importers = [p for p in index.importers.get(rel, ()) if not index.is_test_file(p)
                      and not (index.js.get(p) and index.js[p].is_story)]
-        used_elsewhere = [p for p in index.name_files.get(sym["name"], ()) if p != rel and not index._is_test_file(p)]
+        used_elsewhere = [p for p in index.name_files.get(sym["name"], ()) if p != rel and not index.is_test_file(p)]
         if importers or used_elsewhere:
             continue
         changed = diff is not None and diff.get(rel) is not None

@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import re
 
-from .pyscan import RUNNER_OUTPUT, logic_name, _CREDENTIAL_ENV, _MOCK_NAME, _SENSITIVE_PATH, _TODO, _LOREM
+from . import pyscan
+from .jsnames import Brackets, Names, is_token as _is
+from .pyscan import CUT, RUNNER_OUTPUT, logic_name, receiver, shorten, shorten_checks, _CREDENTIAL_ENV, _MOCK_NAME, _SENSITIVE_PATH, _TODO, _LOREM
 
 JS_EXTENSIONS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts")
 _JSX_EXTENSIONS = (".js", ".jsx", ".tsx", ".mjs")
+_WORK = 1_000_000  # so many names and tokens are gone through for one file, over thirty times what a test file of 40 kB takes
 _PUNCT = sorted([
     ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=",
     "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "/=", "%=", "&=",
@@ -38,18 +41,22 @@ _JS_BUILTINS = {
     "Date", "Symbol", "Map", "Set", "parseInt", "parseFloat", "isNaN", "RegExp", "Error", "describe", "it",
     "test", "require", "jest", "vi", "beforeEach", "afterEach", "beforeAll", "afterAll", "setTimeout",
 }
+_JS_WORDS = set("await async new return const let var function if else for while of in typeof instanceof void delete true false null undefined this throw "
+                "try catch finally yield case switch break continue default class extends import from as".split())
+_ASSERT_METHODS = set("not resolves rejects equal strictEqual deepEqual deepStrictEqual notEqual ok throws rejects match is true truthy falsy regex same".split())
 _NETWORK_MODULES = {"http", "https", "net", "dgram", "tls", "node:http", "node:https", "node:net", "node:dgram",
                     "node:tls", "axios", "node-fetch", "undici", "got", "ws", "request", "superagent"}
 _PROCESS_MODULES = {"child_process", "node:child_process", "execa", "shelljs"}
 
 
 class Tok:
-    __slots__ = ("type", "value", "line")
+    __slots__ = ("type", "value", "line", "within")
 
     def __init__(self, type_, value, line):
         self.type = type_
         self.value = value
         self.line = line
+        self.within = False  # part of a template or of JSX, where a new line does not start a statement
 
     def __repr__(self):  # pragma: no cover - debugging aid
         return "Tok(%s,%r,%d)" % (self.type, self.value, self.line)
@@ -264,6 +271,8 @@ class _Tokenizer:
             sub.line = line
             sub.depth_guard = self.depth_guard
             toks, comments, _ = sub.run()
+            for tok in toks:
+                tok.within = True
             self.toks.extend(toks)
             self.comments.extend(comments)
 
@@ -372,6 +381,8 @@ class JsAnalysis:
         self.default_export = None
         self.names_used = set()
         self.calls_used = set()
+        self.on_import = set()  # those that do not stand in a function with a name, as far as that can be told, see ``callee``
+        self.exported_as = {}  # {name that others import: the name it has here}
         self.jsx_used = set()
         self.tests = []
         self.routes = []
@@ -380,6 +391,9 @@ class JsAnalysis:
         self.suspicious = []
         self.todos = []
         self.mocked_modules = []
+        self.attributes = []  # values that classes and enumerations set: symbols of the kind "attribute"
+        self.helpers = {}  # functions of a test file: {name: which calls decide what, see _chains}
+        self.renamed = {}  # imported names: {name in this file: name in the other file}
         self.module_names = []
         self.main_calls = set()
         self.tamper = []
@@ -401,10 +415,6 @@ def _match_brace(toks, i, open_="{", close="}"):
     return -1
 
 
-def _is(t, type_, value=None):
-    return t is not None and t.type == type_ and (value is None or t.value == value)
-
-
 def analyze(rel: str, source: str) -> JsAnalysis:
     r = JsAnalysis(rel)
     jsx = rel.lower().endswith(_JSX_EXTENSIONS)
@@ -419,7 +429,13 @@ def analyze(rel: str, source: str) -> JsAnalysis:
             if _LOREM.search(line):
                 r.raw_findings.append({"kind": "lorem_ipsum", "line": number, "detail": "lorem ipsum text"})
                 break
-    _Js(r, toks, comments).run()
+    try:
+        _Js(r, toks, comments).run()
+    except Exception as exc:  # RecursionError included; one odd file must not cost the whole report
+        if pyscan.strict and not isinstance(exc, RecursionError):
+            raise
+        r = JsAnalysis(rel)
+        r.parse_error = "internal error: %s: %s" % (type(exc).__name__, str(exc)[:160])
     return r
 
 
@@ -428,6 +444,11 @@ class _Js:
         self.r = r
         self.t = toks
         self.comments = comments
+        self._made = None
+        self.work, self._all, self._named = 0, None, {}
+        self.brackets = Brackets(toks)
+        self.names = None
+        self.renamed = r.renamed
 
     def tok(self, i):
         return self.t[i] if 0 <= i < len(self.t) else None
@@ -444,9 +465,31 @@ class _Js:
             nxt = self.tok(i + 1)
             if tok.type == "id" and nxt is not None and _is(nxt, "punct", "(") and not _is(self.tok(i - 1), "id", "function"):
                 r.calls_used.add(tok.value)
+                called = self.callee(i)
+                if called not in r.on_import and not self._is_named(self.brackets.block[i]):
+                    r.on_import.add(called)
         self._imports()
         self._declarations()
         self._exports()
+        if r.is_test:
+            self.rename()
+            self._made = self._names_made()
+            self.names = Names(self)
+            self.names.work_out()
+            for sym in r.symbols:
+                if sym.get("_range"):
+                    start, end = sym["_range"]
+                    chains = self._chains(start + 1, end)
+                    if not _is(self.tok(start), "punct", "{"):  # (a, b) => value
+                        chains += [("return", t[start].line, *c) for c in self._calls(start + 1, end)]
+                    r.helpers.setdefault(sym["name"], []).extend(chains)
+            # Other test files can import these names, as if a function of that name returned the value.
+            for name, values in self.names.shared().items():
+                for v in values:
+                    if not self._is_function(v.first):
+                        r.helpers.setdefault(name, []).extend(("return", t[v.first].line, *c) for c in self.names.made(len(t) - 1, name) or ())
+                        break
+            self._offered()
         self._tests()
         self._routes()
         self._frontend_calls()
@@ -455,7 +498,41 @@ class _Js:
         if r.is_test:
             self._suspicious()
 
+    def callee(self, i):
+        """The same as ``pyscan.callee`` for the call whose name is token i."""
+        first = i
+        while first > 1 and self.t[first - 1].type == "punct" and self.t[first - 1].value in (".", "?.") and self.t[first - 2].type == "id":
+            first -= 2
+        dot = _is(self.tok(first - 1), "punct", ".") or _is(self.tok(first - 1), "punct", "?.")
+        return "" if dot else self.t[first].value if first < i else None, self.t[i].value
+
+    def _is_named(self, block):
+        """Whether a block belongs to a function with a name, or stands in one."""
+        path = []
+        while block >= 0 and block not in self._named:
+            path.append(block)
+            before, k = self.tok(block - 1), block - 1
+            if _is(before, "punct", "=>"):
+                k -= 1
+            start = self.brackets.partner.get(k, k) if _is(self.tok(k), "punct", ")") else k
+            word = self.tok(start - 1)
+            if _is(before, "punct", "=>"):
+                named = _is(word, "punct", "=") or _is(word, "id", "async") and _is(self.tok(start - 2), "punct", "=")
+            else:
+                named = start < k and _is(word, "id") and word.value not in _KEYWORDS
+            if named:
+                self._named[block] = True
+                break
+            block = self.brackets.block[block]
+        found = block >= 0 and self._named[block]
+        self._named.update((b, found) for b in path if b not in self._named)
+        return found
+
     # -- imports -------------------------------------------------------------
+    def rename(self):
+        """Notes which name of another file each imported name stands for."""
+        self.renamed.update((local, local if name in (None, "*", "default") else name) for imp in self.r.imports for name, local in imp["names"] if local)
+
     def _imports(self):
         t, r = self.t, self.r
         for i, tok in enumerate(t):
@@ -599,7 +676,8 @@ class _Js:
             if lit is not None and lit[1] in (None, ";", ")", ",") and params and logic_name(name):
                 sym["constant_return"] = True
             if j < len(self.t):
-                sym["end_line"] = self.t[min(len(self.t) - 1, j + 1)].line
+                sym["end_line"] = self.t[max(j, min(len(self.t), self._value_end(j)) - 1)].line
+                sym["_range"] = (j - 1, self._value_end(j))
         elif body and body[0] is not None and isinstance(body[1], int):
             start, end = body
             sym["end_line"] = self.t[end].line
@@ -690,6 +768,10 @@ class _Js:
                     del sym
                 i += 1
                 continue
+            if tok.value == "enum" and _is(self.tok(i + 1), "id") and _is(self.tok(i + 2), "punct", "{"):
+                name = t[i + 1].value
+                r.attributes.append({"path": r.rel, "name": name, "qualname": name, "kind": "attribute", "class": None, "line": tok.line,
+                                     "end_line": t[self.brackets.partner.get(i + 2, i + 2)].line})
             if tok.value == "class" and _is(self.tok(i + 1), "id"):
                 name = t[i + 1].value
                 j = i + 2
@@ -759,7 +841,7 @@ class _Js:
                         _is(self.tok(k), "punct", "[") or _is(self.tok(k), "punct", "{") or _is(self.tok(k), "str")):
                     r.raw_findings.append({"kind": "mock_data", "line": tok.line,
                                            "detail": "literal data bound to '%s' in non-test code" % name[:80]})
-                del sym
+                sym["end_line"] = max(sym["line"], t[min(n, self._value_end(k)) - 1].line)
             i += 1
 
     def _params(self, k):
@@ -784,6 +866,19 @@ class _Js:
                 expect_name = False
         return params
 
+    def _attribute(self, class_name, j):
+        """Notes a field such as ``static limit = 24`` when its value is one that the code just writes down. Returns the token after it."""
+        k = j + 1
+        while k < len(self.t) and not (self.t[k].type == "punct" and self.t[k].value in ("=", ";", "}")):
+            k = self.brackets.partner.get(k, k) + 1  # its type
+        end = self._value_end(k + 1) if _is(self.tok(k), "punct", "=") else k
+        value = self.t[k + 1:end]
+        if value and not any(_is(x, "punct", "=>") or x.type == "id" and (x.value in ("new", "function", "await") or _is(y, "punct", "("))
+                             for x, y in zip(value, [*value[1:], None])):
+            self.r.attributes.append({"path": self.r.rel, "name": self.t[j].value, "qualname": class_name + "." + self.t[j].value, "kind": "attribute",
+                                      "class": class_name, "line": self.t[j].line, "end_line": value[-1].line})
+        return max(end, j + 1)
+
     def _class_body(self, class_name, start, end):
         t = self.t
         j = start + 1
@@ -792,6 +887,9 @@ class _Js:
             if _is(cur, "punct", "{"):
                 close = _match_brace(t, j)
                 j = close + 1 if close > 0 else j + 1
+                continue
+            if cur.type == "id" and _is(self.tok(j + 1), "punct", "=") or cur.type == "id" and _is(self.tok(j + 1), "punct", ":"):
+                j = self._attribute(class_name, j)
                 continue
             if cur.type == "id" and cur.value not in _KEYWORDS and _is(self.tok(j + 1), "punct", "(") and not _is(
                     self.tok(j - 1), "punct", "."):
@@ -821,6 +919,7 @@ class _Js:
                             if _is(self.tok(m + 1), "id", "as") and _is(self.tok(m + 2), "id"):
                                 r.exports.add(t[m + 2].value)
                                 r.exports.add(local)
+                                r.exported_as[t[m + 2].value] = local
                                 m += 3
                                 continue
                             r.exports.add(local)
@@ -856,6 +955,98 @@ class _Js:
                 sym["exported"] = True
 
     # -- tests -------------------------------------------------------------------
+    def _callback_start(self, k):
+        """Where the parameters of the function that starts at token k begin."""
+        k += _is(self.tok(k), "id", "async")
+        if _is(self.tok(k), "id", "function"):
+            k += 1 + _is(self.tok(k + 1), "punct", "*")
+            k += _is(self.tok(k), "id")
+        return k
+
+    def _is_function(self, k):
+        """Whether the value that starts at token k is a function."""
+        k = k + 1 if _is(self.tok(k), "id", "async") else k
+        after = self.brackets.partner.get(k, k) + 1 if _is(self.tok(k), "punct", "(") else k + 1
+        return _is(self.tok(k), "id", "function") or _is(self.tok(after), "punct", "=>") or k in self.names.starts
+
+    def _offered(self):
+        """What other files or tests get by name: ``exports.LIMIT = ...``, ``module.exports = { LIMIT: ... }``, ``test.extend({ limit: ... })``."""
+        t, partner = self.t, self.brackets.partner
+        for i, tok in enumerate(t):
+            if tok.type != "id" or tok.value not in ("exports", "default", "extend"):
+                continue
+            k = i + 1
+            if tok.value == "exports" and _is(self.tok(k), "punct", ".") and _is(self.tok(k + 1), "id") and _is(self.tok(k + 2), "punct", "="):
+                self.r.helpers.setdefault(t[k + 1].value, []).extend(("return", tok.line, *c) for c in self._calls(k + 3, self._value_end(k + 3)))
+                continue
+            k += _is(self.tok(k), "punct", "(" if tok.value == "extend" else "=")
+            if not _is(self.tok(k), "punct", "{") or k not in partner:
+                continue
+            end, k = partner[k], k + 1
+            while k < end:
+                after = self._value_end(k)
+                if t[k].type in ("id", "str") and _is(self.tok(k + 1), "punct", ":"):
+                    _, names = self.names.starts.get(self._callback_start(k + 2), (None, ()))
+                    use = names[-1] if names and tok.value == "extend" else None  # a fixture hands its value to this function
+                    self.r.helpers.setdefault(t[k].value, []).extend(
+                        ("return", t[k].line, *c) for c in (c[1:] if c[0] == use else c for c in self._calls(k + 2, after)) if c)
+                k = after + 1
+
+    def _value_start(self, k):
+        """The first token of an expression such as ``[1, 2]``, ``cases`` or ``cases.slice(1)`` that ends with token k."""
+        while k > 0:
+            closing = self.t[k].value if self.t[k].type == "punct" else ""
+            if closing in (")", "]", "}"):
+                opening, depth = {")": "(", "]": "[", "}": "{"}[closing], 0
+                while k > 0:
+                    depth += (self.t[k].value == closing) - (self.t[k].value == opening) if self.t[k].type == "punct" else 0
+                    if depth == 0:
+                        break
+                    k -= 1
+            before = self.tok(k - 1)
+            if _is(before, "punct", "."):
+                k -= 2
+            elif closing in (")", "]") and before is not None and (before.type == "id" and before.value not in _JS_WORDS
+                                                                   or before.type == "punct" and before.value in (")", "]")):
+                k -= 1
+            else:
+                break
+        return max(k, 0)
+
+    def _after_table(self, j):
+        """The parenthesis that holds the title, after a table that is written as a template and the values in it."""
+        k = j + 1
+        while k < len(self.t) and self.t[k].within:
+            k += 1
+        return k if _is(self.tok(k), "punct", "(") else j
+
+    def _table(self, j):
+        """For ``.each`` with its table at token j: the first token of the table, the token after it and the one that opens the title."""
+        if _is(self.tok(j), "punct", "("):
+            close = self.brackets.partner.get(j)
+            return (j + 1, close, close + 1) if close else None
+        if self.tok(j) is not None and self.t[j].type == "tmpl":
+            after = self._after_table(j)
+            return (j + 1, after, after) if after > j else None
+        return None
+
+    def _after_title(self, j):
+        """The token after a title that starts at token j."""
+        depth, k = 0, j + 1
+        while k < min(len(self.t), j + 200) and not (depth == 0 and self.t[k].type == "punct" and self.t[k].value in (",", ")")):
+            depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(self.t[k].value, 0) if self.t[k].type == "punct" else 0
+            k += 1
+        return k
+
+    def _table_names(self, i, give):
+        """Tells which names of a test get their values from the table of ``test.each`` at token i."""
+        k = i + 1
+        while _is(self.tok(k), "punct", ".") and _is(self.tok(k + 1), "id"):
+            k += 2
+        table = self._table(k) if _is(self.tok(k - 1), "id", "each") else None
+        if table:
+            give(self._callback_start(self._after_title(table[2] + 1) + 1), table[0], table[1])
+
     def _callback_body(self, j):
         """From the token after a test name (expected ','), find the callback body range."""
         t = self.t
@@ -898,15 +1089,17 @@ class _Js:
             while _is(self.tok(j), "punct", ".") and _is(self.tok(j + 1), "id"):
                 mods.append(t[j + 1].value)
                 j += 2
-            if "each" in mods and _is(self.tok(j), "punct", "("):
-                close = _match_brace(t, j, "(", ")")
-                j = close + 1 if close > 0 else j
+            table = self._table(j) if "each" in mods else None
+            j = table[2] if table else j
             if not _is(self.tok(j), "punct", "("):
                 continue
             name_tok = self.tok(j + 1)
             if name_tok is None or name_tok.type not in ("str", "tmpl"):
                 continue
-            body = self._callback_body(j + 2)
+            # What a title is put together from follows it: the values of a template, or more parts after a plus sign.
+            comma = self._after_title(j + 1)
+            title = name_tok.value + ("${}" if name_tok.type == "str" and comma > j + 2 else "")
+            body = self._callback_body(comma)
             if tok.value in SUITE_FNS:
                 mod = "skip" if tok.value == "xdescribe" or "skip" in mods else (
                     "only" if tok.value == "fdescribe" or "only" in mods else None)
@@ -914,7 +1107,7 @@ class _Js:
                     suites.append((body[0], body[1], mod))
                 continue
             test = {
-                "name": name_tok.value[:200], "qualname": name_tok.value[:200], "class": None, "line": tok.line,
+                "name": title[:200], "qualname": title[:200], "class": None, "line": tok.line,
                 "end_line": t[body[1]].line if body else tok.line, "path": r.rel, "language": "js",
                 "assertions": 0, "trivial_assertions": [], "skip": None, "xfail": False, "conditional_skip": False,
                 "early_return": None, "unreachable_assertions": [], "commented_assertions": [], "swallowed": [],
@@ -1016,8 +1209,147 @@ class _Js:
         self._js_swallow(test, start, end)
         test["names"] = sorted(names)[:300]
         test["calls"] = sorted(calls)[:200]
-        test["exercises_code"] = exercised
+        test["exercises_code"] = exercised or self._uses_code(start, end)
+        test["chains"] = self._chains(start + 1, end)
         del inner
+
+    def _value_end(self, first):
+        """The token after the value that starts at token ``first``."""
+        t, k = self.t, first
+        while k < len(t):
+            cur, before = t[k], t[k - 1]
+            if cur.type == "punct" and cur.value in (")", "]", "}", ";", ","):
+                return k
+            if k > first and cur.type == "id" and cur.line > before.line and not cur.within and (before.type != "punct" or before.value in (")", "]", "}")):
+                return k
+            k = self.brackets.partner.get(k, k) + 1
+        return k
+
+    def _chains(self, start, end):
+        """Which calls take part in what is checked and returned between these tokens; the same form as in pyscan."""
+        t, out, k = self.t, [], start
+        while k < end:
+            tok, what, stop = t[k], None, k
+            if tok.type == "id" and not _is(self.tok(k - 1), "punct", "."):
+                if tok.value in ("expect", "assert") or tok.value == "t" and _is(self.tok(k + 1), "punct", "."):
+                    what, stop = "check", k + 1
+                    while _is(self.tok(stop), "punct", "(") or _is(self.tok(stop), "punct", ".") and _is(self.tok(stop + 1), "id"):
+                        stop = stop + 2 if t[stop].value == "." else max(stop, _match_brace(t, stop, "(", ")")) + 1
+                elif tok.value in ("if", "while") and _is(self.tok(k + 1), "punct", "("):
+                    what, stop = "check", _match_brace(t, k + 1, "(", ")")
+                elif tok.value == "return":
+                    what, stop = "return", self._value_end(k + 1)
+                elif tok.value not in _JS_BUILTINS | _JS_WORDS and self._starts_statement(k) and self.tok(k + 1) is not None and t[k + 1].value in ("(", "."):
+                    what, stop = "call", self._value_end(k)
+            if what:
+                out.extend((what, tok.line, *c) for c in self._calls(k if what == "call" else k + 1, min(stop, end)))
+            k = stop if what == "check" and stop > k else k + 1
+        return shorten_checks(out)
+
+    def _starts_statement(self, k):
+        before = self.tok(k - 1)
+        if _is(before, "id", "await"):
+            before = self.tok(k - 2)
+        return before is None or before.type == "punct" and before.value in (";", "{", "}") or before.line < self.t[k].line and (
+            before.type != "punct" or before.value in (")", "]"))
+
+    def _calls(self, start, end):
+        """[(outer call, ..., inner call), ...] for the names between two tokens."""
+        if self.too_large():
+            return self.everything()
+        t, out, around = self.t, [], []
+        for i in range(start, end):
+            tok, before = t[i], self.tok(i - 1)
+            if tok.type == "punct" and tok.value == "(":
+                called = before is not None and before.type == "id" and i > start and before.value not in _JS_BUILTINS | _JS_WORDS
+                matcher = called and _is(self.tok(i - 2), "punct", ".") and (before.value in _ASSERT_METHODS or re.match(r"to[A-Z]", before.value))
+                around.append(self.renamed.get(before.value, before.value) if called and not matcher else None)
+            elif tok.type == "punct" and tok.value == ")" and around:
+                around.pop()
+            word, k = tok.value, i + 1
+            if tok.type == "id" and word == "this" and _is(self.tok(k), "punct", ".") and _is(self.tok(k + 1), "id"):
+                word, k = "this." + t[k + 1].value, k + 2
+            elif tok.type != "id" or word in _JS_BUILTINS or word in _JS_WORDS or _is(before, "punct", ".") or _is(before, "punct", "?."):
+                continue
+            elif _is(self.tok(k), "punct", ":") and not _is(before, "punct", "?"):
+                continue  # the key of an object
+            outer, method = tuple(n for n in around if n), None
+            if _is(self.tok(k), "punct", "("):
+                k = _match_brace(t, k, "(", ")") + 1
+            while k and _is(self.tok(k), "punct", ".") and _is(self.tok(k + 1), "id"):
+                if _is(self.tok(k + 2), "punct", "("):
+                    method = t[k + 1].value
+                    k = _match_brace(t, k + 2, "(", ")") + 1
+                else:
+                    if method is None:
+                        out.append((*outer, t[k + 1].value))
+                    k += 2
+            made = self.names.made(i, word)
+            if made is None:
+                made = [(self.renamed.get(word, word),)] if "." not in word else []
+            if method:
+                out.append((*outer, method))
+                made = [(method, *receiver(c)) for c in made]
+            out.extend(outer + c for c in made)
+        self.work += end - start + sum(map(len, out))
+        return shorten(out)
+
+    def too_large(self):
+        """Whether the names in this file are no longer followed one by one, as in a bundle of a whole program."""
+        return self.work > _WORK
+
+    def everything(self):
+        """What is said about a name then: whatever the file imports can take part, in an order that was not worked out."""
+        if self._all is None:
+            t, local = self.t, set(self.renamed)
+            names = local | set(self.renamed.values()) | {
+                t[i + 2].value for i, tok in enumerate(t[:-2]) if tok.type == "id" and tok.value in local and _is(t[i + 1], "punct", ".") and t[i + 2].type == "id"}
+            self._all = [(CUT, *sorted(names))] if names else []
+        return self._all
+
+    def _names_made(self):
+        """Names in this file that are imported, or that get their value from a call or from another such name."""
+        t, made, given = self.t, set(), []
+
+        def note(names, first, after):
+            given.append((names, t[first:after]))
+        for i, tok in enumerate(t):
+            if tok.type != "id" or _is(self.tok(i - 1), "punct", "."):
+                continue
+            if tok.value == "import" and not _is(self.tok(i + 1), "punct", "("):
+                k = i + 1
+                while k < len(t) and k < i + 400 and t[k].type != "str":
+                    made |= {t[k].value} if t[k].type == "id" else set()
+                    k += 1
+                continue
+            names, k = [tok.value], i + 1
+            if tok.value in ("const", "let", "var"):
+                close = max(_match_brace(t, k, *pair) if _is(self.tok(k), "punct", pair[0]) else -1 for pair in ("{}", "[]"))
+                names = [x.value for x in t[k:close if close > 0 else k + 1] if x.type == "id"]
+                k = close + 1 if close > 0 else k + 1
+                if _is(self.tok(k), "id", "of") and _is(self.tok(i - 1), "punct", "("):
+                    note(names, k + 1, max(k + 1, _match_brace(t, i - 1, "(", ")")))
+                    continue
+                while k < len(t) and k < i + 200 and not (t[k].type == "punct" and t[k].value in ("=", ";", ")")):
+                    k += 1  # a type annotation
+            if not _is(self.tok(k), "punct", "="):
+                continue
+            note(names, k + 1, self._value_end(k + 1))
+        for names, value in given:
+            if any(x.type == "id" and (x.value in ("await", "new", "require", "import") or x.value not in _JS_BUILTINS and _is(y, "punct", "("))
+                   for x, y in zip(value, value[1:] + [None])):
+                made |= set(names)
+        for _ in range(4):
+            for names, value in given:
+                if any(x.type == "id" and x.value in made for x in value):
+                    made |= set(names)
+        return made - _JS_BUILTINS - {"vitest", "from", "as", "type"}
+
+    def _uses_code(self, start, end):
+        """Something between these tokens is not just written down in this file."""
+        if self._made is None:
+            self._made = self._names_made()
+        return any(self.t[i].type == "id" and self.t[i].value in self._made and not _is(self.tok(i - 1), "punct", ".") for i in range(start, end))
 
     def _trivial_expect(self, open_idx):
         t = self.t

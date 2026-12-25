@@ -21,9 +21,14 @@ from __future__ import annotations
 
 import difflib
 import hashlib
+from bisect import bisect_left
+from collections import Counter
+from itertools import accumulate
 
 from .diffparse import FileDiff, ParsedDiff
 from .fsguard import is_secret_path
+
+_WORK = 10_000_000  # so many steps, about a second, go into comparing one file in the exact way
 
 
 def _decode(data: bytes) -> str:
@@ -48,6 +53,61 @@ def _binary(data) -> bool:
     return data is not None and b"\x00" in data[:8192]
 
 
+def _shared(old, new):
+    """[(line in ``old``, line in ``new``, how many)]: what both versions have, in the same order.
+
+    difflib finds that best, but would need hours when thousands of lines look the same, as ``},`` in a lock file. When it is too
+    much, the file is first divided at the lines that occur only once, until the parts are small.
+    """
+    counts, matcher = Counter(new), difflib.SequenceMatcher(None, old, new, autojunk=False)
+    steps = [0, *accumulate(1 + counts[line] for line in old)]
+    for divide in (False, True):
+        small = _WORK // 1000 if divide else _WORK
+        todo, found, left, complete = [(0, len(old), 0, len(new))], [], _WORK, True
+        while todo and (complete or divide):
+            a, b, c, d = todo.pop()
+            cost, search, blocks = steps[b] - steps[a], 4 * (b - a + d - c), []
+            if cost > small or divide:
+                blocks = [block for block in _divided(old, new, a, b, c, d, cost > small and search <= left) if block[2]]
+                left -= search if cost > small and search <= left else 0
+            if not blocks and cost <= left:
+                blocks = [block for block in [tuple(matcher.find_longest_match(a, b, c, d))] if block[2]]
+                left -= cost
+            elif not blocks:
+                complete = False
+            for i, j, size in [*blocks, (b, d, 0)] if blocks else ():
+                if a < i and c < j:
+                    todo.append((a, i, c, j))
+                a, c = i + size, j + size
+            found += blocks
+        if complete:
+            break
+    return sorted(found)
+
+
+def _divided(old, new, a, b, c, d, search):
+    """The same for one part: how it begins and ends and, with ``search``, the lines that each version has only once there."""
+    first = last = 0
+    while a + first < b and c + first < d and old[a + first] == new[c + first]:
+        first += 1
+    while a + first < b - last and c + first < d - last and old[b - last - 1] == new[d - last - 1]:
+        last += 1
+    ends, rows, once = [], [], []
+    if search:
+        part, counts, others = range(a + first, b - last), Counter(old[a + first:b - last]), Counter(new[c + first:d - last])
+        at = {line: j for j, line in enumerate(new[c + first:d - last], c + first) if others[line] == 1}
+        for i in part:  # the longest row of them that has the same order in both
+            j = at.get(old[i]) if counts[old[i]] == 1 else None
+            if j is not None:
+                k = bisect_left(ends, j)
+                ends[k:k + 1], rows[k:k + 1] = [j], [(i, j, rows[k - 1] if k else None)]
+        row = rows[-1] if rows else None
+        while row:
+            once.append((row[0], row[1], 1))
+            row = row[2]
+    return [(a, c, first), *reversed(once), (b - last, d - last, last)]
+
+
 def make_filediff(status, old_path, new_path, old_data, new_data):
     fd = FileDiff()
     fd.status = status
@@ -58,16 +118,16 @@ def make_filediff(status, old_path, new_path, old_data, new_data):
         return fd
     old_lines = _lines(old_data) if old_data is not None else []
     new_lines = _lines(new_data) if new_data is not None else []
-    big = len(old_lines) * len(new_lines) > 40_000_000
-    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=big)
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            continue
-        for k in range(i1, i2):
-            fd.removed.append((k + 1, old_lines[k]))
-        for k in range(j1, j2):
-            fd.added.append((k + 1, new_lines[k]))
-        fd.hunks.append((j1 + 1 if j2 > j1 else j1, j2 - j1))
+    i1 = j1 = 0
+    for i2, j2, size in [*_shared(old_lines, new_lines), (len(old_lines), len(new_lines), 0)]:
+        if i1 < i2 or j1 < j2:
+            for k in range(i1, i2):
+                fd.removed.append((k + 1, old_lines[k]))
+            for k in range(j1, j2):
+                fd.added.append((k + 1, new_lines[k]))
+            fd.hunks.append((j1 + 1 if j2 > j1 else j1, j2 - j1))
+            fd.cuts += [j1] if j2 == j1 else []
+        i1, j1 = i2 + size, j2 + size
     return fd
 
 
@@ -139,6 +199,8 @@ def compare(git, fs, base, current=None, max_each=8 * 1024 * 1024, max_total=256
         if _norm(old) == _norm(new):
             info["eol_only"] += 1
             continue
+        if current is None and fs.holds_lfs(rel, old):
+            continue  # git stores a git-lfs pointer in place of the content
         result.files[rel] = make_filediff("modified", rel, rel, old, new)
     for rel, sha in staged.items():
         info["staged_only"] += 1

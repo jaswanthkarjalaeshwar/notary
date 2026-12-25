@@ -1,12 +1,16 @@
 """Unit tests with independently known expected results."""
 
+import difflib
 import hashlib
 import json
+import random
+import time
 import unittest
+from unittest import mock
 
 from tests.helpers import NotaryTestCase  # noqa: F401  (sets sys.path)
 
-from notary_lib import artifacts, diffparse, extract, gate, jsscan, pyscan, regress, sanitize
+from notary_lib import artifacts, diffparse, extract, gate, jsscan, pyscan, regress, sanitize, wtdiff
 from notary_lib.schema import validate
 
 
@@ -285,6 +289,48 @@ class RegressTests(unittest.TestCase):
         schema = {"type": "object", "required": ["a"], "properties": {"a": {"enum": [1, 2]}}, "additionalProperties": False}
         self.assertEqual(validate({"a": 1}, schema), [])
         self.assertTrue(validate({"a": 3, "b": 1}, schema))
+
+
+class ComparisonWithTheVersionBefore(unittest.TestCase):
+    """Which lines of a file changed."""
+
+    def compared(self, old, new):
+        """The comparison, checked for putting the new version together from the lines that stayed and those that came."""
+        fd = wtdiff.make_filediff("modified", "a", "a", *("".join(line + "\n" for line in lines).encode() for lines in (old, new)))
+        gone, came = dict(fd.removed), dict(fd.added)
+        self.assertEqual([gone[n] for n in sorted(gone)], [old[n - 1] for n in sorted(gone)])
+        kept = iter([line for n, line in enumerate(old, 1) if n not in gone])
+        self.assertEqual([came[n] if n in came else next(kept, None) for n in range(1, len(new) + 1)], new)
+        self.assertIsNone(next(kept, None))
+        return fd
+
+    def test_ordinary_files_and_files_that_are_too_much(self):
+        with open(__file__, encoding="utf-8") as handle:
+            lines = [line for line in handle.read().splitlines() if line][:400]
+        chance = random.Random(3)
+        for n in range(60):
+            old = [chance.choice("abc") for _ in range(80)] if n % 3 == 0 else lines
+            new = list(old)
+            for _ in range(chance.choice([0, 1, 5, 30])):
+                at, many = chance.randrange(len(new) + 1), chance.choice([1, 2, 9])
+                new[at:at + many] = [chance.choice(["x = 1", "return", "    y = %d" % n]) for _ in range(chance.choice([0, 1, many]))]
+            best = [(a, b, c, d) for what, a, b, c, d in difflib.SequenceMatcher(None, old, new, autojunk=False).get_opcodes() if what != "equal"]
+            self.assertEqual(self.compared(old, new).hunks, [(c + 1 if d > c else c, d - c) for _, _, c, d in best])
+            for work in (0, 3000):
+                with mock.patch.object(wtdiff, "_WORK", work):
+                    self.compared(old, new)
+
+    def test_many_lines_that_look_the_same(self):
+        """Every entry of a lock file ends in the same six lines."""
+        def lock(newer):
+            for n in range(3000):
+                version = "2.%d.0" % n if n in newer else "1.%d.0" % (n % 9)
+                yield from ('    "node_modules/pkg%d": {' % n, '      "version": "%s",' % version, '      "resolved": "https://registry.example/pkg%d-%s.tgz",' % (n, version),
+                            '      "dev": true,', '      "license": "MIT",', '      "engines": {', '        "node": ">=18"', "      }", "    },")
+        started = time.monotonic()
+        fd = self.compared(list(lock(())), list(lock(range(0, 3000, 5))))
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEqual((len(fd.added), len(fd.removed), len(fd.hunks)), (1200, 1200, 600))
 
 
 if __name__ == "__main__":

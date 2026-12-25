@@ -14,6 +14,7 @@ import re
 from . import extract, names
 from .common import stable_id
 from .evidence import line_excerpt
+from .reliance import Reliance, describe
 from .sanitize import sanitize
 
 STATUSES = ("verified", "partially_verified", "failed", "blocked", "untested", "not_applicable")
@@ -86,7 +87,7 @@ _DEPLOY_FILES = re.compile(r"(?:^|/)(?:Dockerfile|docker-compose\.ya?ml|vercel\.
                            r"render\.ya?ml|app\.ya?ml|Procfile|serverless\.ya?ml|k8s/|helm/|\.github/workflows/[^/]*deploy)", re.I)
 _DOC_WORDS = {"readme", "docs", "doc", "documentation", "document", "documented", "guide", "setup", "usage",
               "instructions", "section", "changelog", "step", "steps", "api"}
-ENV_CLASSES = ("missing_dependency", "environment", "timeout", "executable_missing")
+ENV_CLASSES = ("missing_dependency", "environment", "timeout", "executable_missing", "test_not_found", "other_code_tested")
 EMPTY_DIFF_NOTE = ("The diff is empty, so nothing is under review and no evidence can be independent of the change. "
                    "Check that the base names a commit from before the work.")
 IN_PROCESS_NOTE = ("The test ran in the same process as the code under review; notary found no known tampering, "
@@ -97,8 +98,10 @@ _INTEGRITY_BLOCKING = {"no_assertions", "trivial_assertion", "skipped_test", "ea
 
 class LedgerBuilder:
     def __init__(self, index, diff, diff_info, store, findings, per_test_findings, runs, artifacts, dynamic,
-                 contradictions, impact=None):
+                 contradictions, impact=None, origin=None):
         self.index = index
+        self.origin = origin
+        self.reliance = None
         self.diff = diff
         self.diff_info = diff_info or {}
         self.store = store
@@ -120,6 +123,7 @@ class LedgerBuilder:
         """Per-test outcomes across runs. Passes count as independent only from independent runs;
         failures count from every run (a party cannot gain by faking a failure)."""
         out = {}
+        paths = {t["id"]: t["path"] for t in self.index.tests}
 
         def rec_for(test_id):
             return out.setdefault(test_id, {"outcomes": [], "evidence": [], "failure_class": None,
@@ -144,18 +148,29 @@ class LedgerBuilder:
                 if outcome in ("failed", "error") and run.get("failure_class") in ENV_CLASSES:
                     rec["failure_class"] = run.get("failure_class")
                 if outcome in ("passed", "xpass"):
-                    if trust.get("independent"):
+                    data = (run.get("test_data") or {}).get(paths.get(test_id)) or {}
+                    if trust.get("independent") and not data.get("changed"):
                         rec["independent_pass"] = True
                         rec["vouched"].update(trust.get("vouched_changed_files") or [])
+                        rec["vouched"].update(data.get("vouched") or [])
                     else:
-                        from .dynamic import describe_untrusted
-                        reason = describe_untrusted(trust)
+                        from .dynamic import describe_data, describe_untrusted
+                        reason = describe_data(data["changed"], run["data_status"]) if trust.get("independent") else describe_untrusted(trust)
                         if reason and reason not in rec["untrusted_reasons"]:
                             rec["untrusted_reasons"].append(reason)
         for rec in out.values():
             fine = [o for o in rec["outcomes"] if o != "passed_coarse"]
             rec["flaky"] = "passed" in fine and any(o in ("failed", "error") for o in fine)
         return out
+
+    def _did_not_run(self, test):
+        """Whether the commands ran other tests and left out this one, although it says something about the change.
+
+        A test that the change wrote does not, so it can stay out of the run with the old ones.
+        """
+        ran = [r for r in self.runs if r.get("case_outcomes")]
+        counts = not test.get("skip") and self.origin is not None and (self._from_before(test) or self.origin.vouched(test["path"]))
+        return bool(ran) and counts and not any(test["id"] in r["case_outcomes"] or test["path"] in r.get("whole_files", ()) for r in ran)
 
     def _aggregate_artifacts(self):
         out = {}
@@ -353,12 +368,34 @@ class LedgerBuilder:
             if not sym_tokens:
                 continue
             shared = tokens & sym_tokens
-            strong = len(shared) >= 2 or (len(shared) == 1 and len(sym_tokens) == 1 and len(next(iter(shared))) >= 6)
+            strong = len(shared) >= 2 or (len(shared) == 1 and len(sym_tokens) == 1 and len(sym["name"].strip("_")) >= 6)
             if not strong:
                 continue
             scored.append((sym["path"] in changed, len(shared), len(shared) / len(sym_tokens), sym))
         scored.sort(key=lambda x: (-int(x[0]), -x[1], -x[2], x[3]["path"], x[3]["line"]))
         return [self._symbol_impl(s[3], "heuristic_name_match", False) for s in scored[:3]]
+
+    def _described(self, criteria):
+        """The code that the user's criteria name themselves; what the agent's claims add to them does not count."""
+        out = set()
+        for entry in criteria:
+            named = [i for i in self.locate(entry, include_links=False)[0] if i["explicit"]]
+            with_symbols = {i["path"] for i in named if i["symbol"]}
+            out |= {(i["path"], i["symbol"]) for i in named if i["symbol"] or i["path"] not in with_symbols}
+        return out
+
+    def _rests_on_changes(self, rows, real):
+        """Passing tests that decide with other changed code do not verify this item: marks their rows and returns that code."""
+        own = {i["symbol"].split(".")[-1] for i in real if i["symbol"]}
+        own |= {s["name"] for i in real if not i["symbol"] for s in self.index.symbols if s["path"] == i["path"]}
+        out = []
+        for row in rows if self.reliance is not None else ():
+            if row["runtime"] and row["runtime"]["outcome"] == "passed":
+                found = self.reliance.deciding(row["test"], own)
+                if found:
+                    row["runtime"] = dict(row["runtime"], outcome="passed_with_changed_code")
+                    out.append((row["test"], found))
+        return out
 
     # -- tests -------------------------------------------------------------------------
     def related_tests(self, entry, impl, test_refs):
@@ -551,6 +588,11 @@ class LedgerBuilder:
             ctx["uncertainty"].append("Dynamic verification was not requested; no test was executed in this run.")
         elif state == "blocked":
             ctx["uncertainty"].append("Dynamic verification was blocked: %s." % "; ".join(self.dynamic.get("reasons", [])[:2]))
+        elif self.runs:
+            unread = not any((r.get("results") or {}).get("totals") for r in self.runs)
+            ctx["uncertainty"].append(
+                "The commands ran, but notary could not read results per test from their output. Run the test runner directly, or with a "
+                "reporter that writes TAP or JUnit." if unread else "The commands that ran reported no result for the related tests.")
 
     # ---- rules --------------------------------------------------------------------------------
     def _rule_implementation(self, entry, ctx):
@@ -597,12 +639,12 @@ class LedgerBuilder:
                 i["symbol"] or i["path"] for i in considered if i["placeholder"])[:200])
         related = self.related_tests(entry, real, test_refs)
         rows = self._record_tests(ctx, related)
+        with_changes = self._rests_on_changes(rows, real)
         executed = [r for r in rows if r["runtime"]]
         if executed:
             ctx["verification_method"] = "static_analysis+test_execution"
         failed = [r for r in executed if r["runtime"]["outcome"] == "failed"]
-        env_failed = [r for r in failed if r["runtime"].get("failure_class") in ("missing_dependency", "environment",
-                                                                                  "timeout", "executable_missing")]
+        env_failed = [r for r in failed if r["runtime"].get("failure_class") in ENV_CLASSES]
         hard_failed = [r for r in failed if r not in env_failed]
         if hard_failed:
             ctx["uncertainty"].append("Related test %s failed when executed here." % hard_failed[0]["test"]["qualname"])
@@ -625,7 +667,11 @@ class LedgerBuilder:
         stub = any(i["constant_return"] for i in real)
         qualified = [r for r in executed if r["runtime"]["outcome"] == "passed" and r["meaningful"]
                      and r["relation"] != "imports_file"]
-        if qualified and explicit_trace and not stub:
+        left_out = [r["test"] for r in rows if r["relation"] != "imports_file" and self._did_not_run(r["test"])]
+        if qualified and left_out:
+            ctx["uncertainty"].append("%d related test(s) did not run: %s. Run them too, and tests whose file the change touched in a command of their own." % (
+                len(left_out), ", ".join("%s in %s" % (t["qualname"], t["path"]) for t in left_out[:3])))
+        elif qualified and explicit_trace and not stub:
             ctx["uncertainty"].append(IN_PROCESS_NOTE)
             ctx["vouched"] = sorted({f for r in qualified for f in r["runtime"].get("vouched") or []})
             return "verified", "I6", "related_test_passed"
@@ -647,7 +693,10 @@ class LedgerBuilder:
                     "Related test %s passed, but its result cannot verify the claim: %s. Review the tests and vouch "
                     "for them with --trusted-tests, or run tests that existed before the change." % (
                         untrusted[0]["test"]["qualname"], reason))
-            weak = [r for r in executed if r["runtime"]["outcome"] in ("passed", "passed_coarse", "passed_untrusted")
+            if with_changes and not qualified:
+                test, code = with_changes[0]
+                ctx["uncertainty"].append("Related test %s passed, but it also relies on %s." % (test["qualname"], describe(code)))
+            weak = [r for r in executed if r["runtime"]["outcome"] in ("passed", "passed_coarse", "passed_untrusted", "passed_with_changed_code")
                     and not r["meaningful"]]
             if weak:
                 ctx["uncertainty"].append("Related test %s passed but has integrity issues (%s)." % (
@@ -675,6 +724,11 @@ class LedgerBuilder:
         if entry["claim_type"] == "fixed":
             ctx["uncertainty"].append("The original failure was not reproduced by notary.")
         return "partially_verified", "I7", "static_evidence_only" if not executed else "verification_incomplete"
+
+    def _from_before(self, test):
+        """Whether the base revision holds this test, with whatever skips it, just like that."""
+        first = min(test["line"], (test.get("skip") or test)["line"])
+        return self.origin is not None and self.origin.before_change(test["path"], self.diff, first, test["end_line"])
 
     def _executed_totals(self):
         runs = [r for r in self.runs if r.get("results") and r["results"].get("totals")]
@@ -714,16 +768,26 @@ class LedgerBuilder:
             if not parsed:
                 ctx["uncertainty"].append("Commands exited 0 but produced no parseable test results.")
                 return "partially_verified", "T3", "exit_status_only"
-            skipped = max(r["results"]["totals"]["skipped"] for r in parsed)
+            old = {t["id"] for t in self.index.tests if t.get("skip") and self._from_before(t)}
+            skipped = max(r["results"]["totals"]["skipped"] - sum(t in old and o == "skipped" for t, o in r.get("case_outcomes", {}).items())
+                          for r in parsed)
             ran_any = any(r["results"]["totals"]["tests"] - r["results"]["totals"]["skipped"] > 0 for r in parsed)
             if not ran_any:
                 ctx["uncertainty"].append("The commands ran zero tests.")
                 return "untested", "T4", "no_tests_executed"
             discovered = {t["id"] for t in self.index.tests if not t.get("skip")}
             independent_full = [r for r in parsed if r.get("full_suite") and (r.get("trust") or {}).get("independent", True)]
-            passed_full = set()
+            paths = {t["id"]: t["path"] for t in self.index.tests}
+            passed_full, vouched_data, on_data = set(), set(), {}
             for r in independent_full:
-                passed_full |= {t for t, o in r.get("case_outcomes", {}).items() if o in ("passed", "xpass")}
+                data = r.get("test_data") or {}
+                for t, o in r.get("case_outcomes", {}).items():
+                    rests_on = data.get(paths.get(t)) or {}
+                    if o in ("passed", "xpass") and rests_on.get("changed"):
+                        on_data.setdefault(paths.get(t), rests_on["changed"])
+                    elif o in ("passed", "xpass"):
+                        passed_full.add(t)
+                        vouched_data.update(rests_on.get("vouched") or [])
             flaky = [t for t, rec in self.test_outcomes.items() if rec.get("flaky")]
             caveats = []
             if flaky:
@@ -734,8 +798,15 @@ class LedgerBuilder:
             if untrusted and not independent_full:
                 from .dynamic import describe_untrusted
                 caveats.append("the passing runs are not independent (%s)" % describe_untrusted(untrusted[0]["trust"]))
+            if on_data:
+                test, files = sorted(on_data.items())[0]
+                caveats.append("%s can read files that the change under review touched (%s)" % (
+                    test if len(on_data) == 1 else "%d test files, such as %s," % (len(on_data), test), ", ".join(files[:3])))
             if not any(r.get("full_suite") for r in parsed):
                 caveats.append("every command selected a subset of the tests (paths, node ids or filters)")
+            checker = self.reliance.checker() if self.reliance is not None else None
+            if checker:
+                caveats.append("the tests check with %s" % describe(checker))
             missing = discovered - passed_full
             if missing and not caveats:
                 caveats.append("%d of %d discovered tests did not report a pass in an independent full-suite run" % (
@@ -748,8 +819,10 @@ class LedgerBuilder:
                 ctx["uncertainty"].append("Tests passed, but %s." % "; ".join(caveats))
                 return "partially_verified", "T3", "passed_with_caveats"
             ctx["uncertainty"].append(IN_PROCESS_NOTE)
+            if any(r["results"]["totals"]["skipped"] for r in parsed):
+                ctx["uncertainty"].append("Some tests are always skipped, as they were before the change.")
             ctx["vouched"] = sorted({f for r in independent_full for f in (r.get("trust") or {}).get(
-                "vouched_changed_files") or []})
+                "vouched_changed_files") or []} | vouched_data)
             return "verified", "T1", "tests_passed_here"
         usable = [a for a in self.artifacts if a.get("usable")]
         unusable = [a for a in self.artifacts if not a.get("usable")]
@@ -1017,6 +1090,8 @@ class LedgerBuilder:
 
     def build(self, criteria, claims):
         self.link(claims, criteria)
+        if self.origin is not None and self.origin.base is not None:
+            self.reliance = Reliance(self.index, self.diff, self.origin, self._described(criteria))
         entries = [self.evaluate(c) for c in criteria] + [self.evaluate(c) for c in claims]
         for pair in self.contradictions:
             ev = self.store.add("user_assertion", "criteria %s and %s conflict (%s)" % (pair["a"], pair["b"], pair["kind"]),

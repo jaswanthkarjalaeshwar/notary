@@ -132,8 +132,12 @@ def build_manifest(ledger, ledger_raw_sha, now_iso):
         argv.extend(["--base", invocation["base"]])
     if invocation.get("head"):
         argv.extend(["--head", invocation["head"]])
+    for item in invocation.get("trusted_tests") or []:
+        argv.extend(["--trusted-tests", item["path"]])
     if invocation.get("allow_exec"):
         argv.append("--allow-exec")
+        for name in invocation.get("pass_env") or []:
+            argv.extend(["--pass-env", name])
         for command in invocation.get("commands", []):
             argv.extend(["--command", " ".join(command)])
         if invocation.get("accept_host_execution"):
@@ -153,6 +157,8 @@ def build_manifest(ledger, ledger_raw_sha, now_iso):
         assumptions.append("Dynamic verification %s; isolation basis: %s." % (dyn.get("state"), iso.get("basis", "n/a")))
         for run in dyn.get("runs", [])[:20]:
             assumptions.append("Command %s used executable %s." % (" ".join(run.get("argv", []))[:120], run.get("executable")))
+        if invocation.get("pass_env"):
+            assumptions.append("The tests saw these variables of the caller's environment, whose values are not recorded: %s." % ", ".join(invocation["pass_env"]))
     else:
         assumptions.append("No commands were executed; results are static.")
     assumptions.append("Same repository state (fingerprint) and the same input files (by sha256) are required to reproduce.")

@@ -7,6 +7,7 @@ rejected and reported, never resolved.
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 
 from .fsguard import safe_rel
 
@@ -56,7 +57,7 @@ def _strip_prefix(path: str):
 
 
 class FileDiff:
-    __slots__ = ("old_path", "new_path", "status", "added", "removed", "hunks", "binary")
+    __slots__ = ("old_path", "new_path", "status", "added", "removed", "hunks", "cuts", "binary", "_places")
 
     def __init__(self):
         self.old_path = None
@@ -65,7 +66,9 @@ class FileDiff:
         self.added = []    # (new_line_no, text)
         self.removed = []  # (old_line_no, text)
         self.hunks = []    # (new_start, new_count)
+        self.cuts = []     # new line numbers after which lines were deleted and none added
         self.binary = False
+        self._places = None
 
     @property
     def path(self):
@@ -75,14 +78,13 @@ class FileDiff:
         return {n for n, _ in self.added}
 
     def touches(self, start: int, end: int) -> bool:
-        """True if an added line or a hunk boundary falls inside [start, end]."""
-        for n, _ in self.added:
-            if start <= n <= end:
-                return True
-        for hstart, hcount in self.hunks:
-            if hcount == 0 and start <= hstart <= end:
-                return True  # pure deletion inside the range
-        return False
+        """True if a line in [start, end] was added, or lines were deleted between them or right after them."""
+        many = len(self.added), len(self.cuts)
+        if self._places is None or self._places[0] != many:
+            self._places = many, sorted({*self.changed_new_lines(), *self.cuts})
+        places = self._places[1]
+        at = bisect_left(places, start)
+        return at < len(places) and places[at] <= end
 
 
 class ParsedDiff:
@@ -171,6 +173,7 @@ def parse(text: str, max_files: int = 20000) -> ParsedDiff:
             old_left = int(hm.group(2)) if hm.group(2) is not None else 1
             new_left = int(hm.group(4)) if hm.group(4) is not None else 1
             current.hunks.append((new_no, new_left))
+            new_no += 0 if new_left else 1  # with no new lines the header names the line before the deletion
             in_hunk = old_left > 0 or new_left > 0
             continue
         if not in_hunk:
@@ -178,11 +181,15 @@ def parse(text: str, max_files: int = 20000) -> ParsedDiff:
         if line.startswith("\\"):
             continue  # "\ No newline at end of file"
         if line.startswith("+"):
+            if current.cuts and current.cuts[-1] == new_no - 1 and current.removed:
+                current.cuts.pop()  # replaced, not deleted
             current.added.append((new_no, line[1:]))
             new_no += 1
             new_left -= 1
         elif line.startswith("-"):
             current.removed.append((old_no, line[1:]))
+            if not current.cuts or current.cuts[-1] != new_no - 1:
+                current.cuts.append(new_no - 1)
             old_no += 1
             old_left -= 1
         elif line.startswith(" ") or line == "":

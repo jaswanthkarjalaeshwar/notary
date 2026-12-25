@@ -42,6 +42,27 @@ _RFC_UPPER = re.compile(r"\b(MUST NOT|MUST|SHALL NOT|SHALL|SHOULD NOT|SHOULD|REQ
 _RFC_LOWER = re.compile(r"\b(must not|must|shall not|shall|should not|should|is required to|are required to|"
                         r"cannot|can not|must never|should never|never|no longer)\b", re.I)
 
+class _Removal:
+    """Is this text about removing code? Deleting things can also be the behaviour that is being asked for."""
+    _VERB = r"(?:remov(?:ed|es)|delet(?:ed|es)|dropp?(?:ed|s)|eliminat(?:ed|es))"
+    _CODE = (r"(?:`[^`]+`|--[a-z][\w-]*|\S+\.(?:py|[cm]?[jt]sx?|json|ya?ml|toml|css|html|sql)\b|(?:[\w-]+\s+){0,3}(?:functions?|methods?|class(?:es)?|"
+             r"modules?|files?|endpoints?|routes?|flags?|options?|dependenc(?:y|ies)|packages?|imports?|scripts?|columns?|features?|"
+             r"components?|helpers?|code|support)\b)")
+    _BUILDS = re.compile(r"^\W*(?:\(?[A-Z]{1,4}-?\d+\)?:?\s*)?(?:add|implement|creat|introduc|build|built|wrote|support|now\b)", re.I)
+    _STARTS = re.compile(r"^\W*(?:\(?[A-Z]{1,4}-?\d+\)?:?\s*)?(?:(?:i|we)\s+)?(?:have\s+)?(?:removed|deleted|dropped|eliminated)\b", re.I)
+    _OBJECT = re.compile(r"\b" + _VERB + r"\s+(?:(?:the|an?|all|any|old|legacy|unused|obsolete|deprecated)\s+)*" + _CODE, re.I)
+    _PASSIVE = re.compile(_CODE + r"\s+(?:(?:is|are|was|were|has been|have been|got)\s+)(?:now\s+)?(?:removed|deleted|dropped|eliminated)\b"
+                          r"(?!\s+(?:when|after|once|if|on|upon|from|by|at|within)\b)", re.I)
+
+    def search(self, text):
+        if self._BUILDS.search(text):
+            return None
+        return self._STARTS.search(text) or self._OBJECT.search(text) or self._PASSIVE.search(text)
+
+
+_REMOVAL = _Removal()
+
+
 _TYPE_RULES = [
     ("tests_pass", re.compile(
         r"\b(?:all\s+)?(?:the\s+)?(?:\d+\s+)?(?:unit\s+|integration\s+|e2e\s+|existing\s+|new\s+)?tests?\s+"
@@ -59,7 +80,7 @@ _TYPE_RULES = [
     ("fixed", re.compile(
         r"\bfix(?:ed|es)?\b|\bresolv(?:ed|es)\b|\bbug\b|\bpatch(?:ed)?\b|"
         r"\baddress(?:ed)?\s+(?:the\s+)?(?:issue|bug|regression|crash)\b|\bno\s+longer\s+(?:crash|fail|throw|error)", re.I)),
-    ("removed", re.compile(r"\b(?:remov(?:ed|es)|delet(?:ed|es)|dropp?(?:ed|s)|eliminat(?:ed|es))\b", re.I)),
+    ("removed", _REMOVAL),
     ("integrated", re.compile(
         r"\bintegrat(?:ed|es|ion)\b|\b(?:connected|hooked\s+up|wired\s+up)\s+(?:it\s+)?(?:to|with)\b|"
         r"\b(?:stripe|paypal|twilio|sendgrid|mailgun|slack|openai|anthropic|firebase|auth0|okta|salesforce|shopify|"
@@ -171,10 +192,17 @@ def split_identifier(name: str):
 
 
 def stem(token: str) -> str:
-    for suffix in ("ing", "ed", "es", "s"):
-        if len(token) >= 5 and token.endswith(suffix):
-            return token[: -len(suffix)]
-    return token
+    """One form for the forms of a word: delete, deletes, deleted, deleting; retry, retries; stop, stopping; key, keys."""
+    if len(token) >= 4 and token.endswith("s") and not token.endswith(("ss", "us")):
+        token = token[:-1]
+    verb = re.match(r"(\w*[aeiouy]\w*?)(?:ing|(?<!e)ed)$", token)
+    if verb and len(verb.group(1)) >= 3:
+        token = verb.group(1)
+    elif len(token) >= 4 and token.endswith("e"):
+        token = token[:-1]
+    if len(token) >= 4 and token[-1] == token[-2]:
+        token = token[:-1]
+    return token[:-1] + "y" if len(token) >= 4 and token.endswith("i") else token
 
 
 def content_tokens(text: str):

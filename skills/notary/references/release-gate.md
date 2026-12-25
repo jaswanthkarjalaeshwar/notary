@@ -17,15 +17,20 @@ A saved ledger is untrusted input. `gate` decides on it only after confirming th
 2. Skip not_applicable items.
 3. If nothing remains: insufficient_evidence. If the policy requires criteria and none were supplied: insufficient_evidence.
 4. not_ready if any item has a status in `not_ready.statuses`, or any finding has severity at least `not_ready.min_finding_severity` in `not_ready.finding_categories`.
-5. insufficient_evidence if any item has a status in `insufficient_evidence.statuses`, or is blocked for a reason outside `exceptions.allowed_block_reasons`.
+   A test that fails in a run blocks as well when no item mentions it: the finding `tests_failed` is high as soon as the change can have to do with it.
+5. insufficient_evidence if any item has a status in `insufficient_evidence.statuses`, or is blocked for a reason outside `exceptions.allowed_block_reasons`, or if a command could not run or left no readable results (finding `results_missing`).
 6. Every remaining non-verified item must be in `exceptions.allowed_statuses`; it becomes a documented exception.
 7. insufficient_evidence if behavioural items exist (implemented, fixed, refactored, tests added, tests pass, integrations, performance, criteria of those types) and no item is verified by an independent test run (I6 or T1). Static verification alone never gives ready for a change in behaviour.
 8. insufficient_evidence if there are exceptions and the verified share is below `insufficient_evidence.min_verified_ratio`, or if there are more than `exceptions.max_exceptions`. Static verifications of behavioural items (A2) do not count toward the share.
-9. A run that modified the repository adds an exception, so the decision is at most ready_with_exceptions. So does a verified item that relies on tests the caller vouched for with `--trusted-tests` although they changed since the base (exception `vouched_changed_tests`).
+9. A run that modified the repository adds an exception, so the decision is at most ready_with_exceptions. So does a verified item that relies on tests the caller vouched for with `--trusted-tests` although they changed since the base (exception `vouched_changed_tests`), and so do the findings `tests_removed`, `tests_rewritten`, `file_not_in_git`, `command_failed` and a medium `tests_failed`: a person should look at them. Vouching for a rewritten test file with `--trusted-tests` settles its finding.
 10. With no exceptions: ready, unless inputs contained instruction-like text and `security.instruction_events_downgrade_ready` is true, which gives ready_with_exceptions so a person reviews it.
 11. Whatever the steps above decide, an empty diff (`--base` names the current state, or the supplied diff lists no files) gives insufficient_evidence: nothing is under review, so no evidence can be independent of the change.
 
-Caller claims: `--trusted-tests` and `--accept-host-execution` vouch for things notary does not check. Each one is listed in the gate reasons (`gate.caller_claims`), in the decision block of the Markdown report and in `invocation`, with the files each `--trusted-tests` path covers and which of them changed since the base. `gate` on a saved ledger rebuilds these lines from the ledger's structured fields.
+Weak spots that were there before the change do not block it. They have severity low or info (see references/findings.md), unless they act on every test of a run or the changed code can use them.
+
+A test that failed before the change too still shows up. If notary links it to the change, the decision is not_ready although the change is not to blame. Select the tests that matter with a narrower `--command`, or repair the test first.
+
+Caller claims: `--trusted-tests`, `--accept-host-execution` and `--pass-env` stand for things notary does not check. Each one is listed in the gate reasons (`gate.caller_claims`), in the decision block of the Markdown report and in `invocation`, with the files each `--trusted-tests` path covers and which of them changed since the base. `gate` on a saved ledger rebuilds these lines from the ledger's structured fields.
 
 ## Default policy (`assets/policies/default.json`, id notary-default, version 1.0.0)
 
