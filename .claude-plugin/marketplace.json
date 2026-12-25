@@ -3,12 +3,12 @@
   "owner": {
     "name": "Jaswanth Karjala Eshwar"
   },
-  "description": "notary: evidence based verification of work delivered by AI coding agents.",
+  "description": "Your AI agent says the work is done. notary checks whether that is true.",
   "plugins": [
     {
       "name": "notary",
       "source": "./",
-      "description": "Verify whether a coding agent actually delivered what it claimed, with a claim by claim evidence ledger."
+      "description": "Your AI agent says the work is done. notary checks whether that is true."
     }
   ]
 }

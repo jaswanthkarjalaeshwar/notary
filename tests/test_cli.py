@@ -4,7 +4,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import subprocess
 import sys
 import unittest
@@ -81,16 +80,18 @@ class CliCommands(NotaryTestCase):
 
     @unittest.skipUnless(HAVE_GIT, "git required")
     def test_the_example_in_the_readme(self):
-        """It is what the tool really prints for that fixture, whatever the number of the run."""
+        """It is what the tool really prints for that fixture. A line that ends in three dots was cut there."""
         sc, out = self.scenario("fabricated_summary"), io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertEqual(cli.main(["verify", "--repo", sc["repo"], "--criteria", sc["criteria"], "--summary", sc["summary"], "--deterministic"]), 0)
+            self.assertEqual(cli.main(["verify", "--repo", sc["repo"], "--criteria", sc["criteria"], "--summary", sc["summary"], "--detail", "full",
+                                       "--deterministic"]), 0)
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as handle:
-            example = handle.read().partition("## Example")[2].split("```")[1]
-        self.assertIn("| S2 |", example)
-        printed = [re.sub(r"RUN-\w+", "RUN", line) for line in out.getvalue().splitlines()]
-        for line in filter(None, example.strip().splitlines()):
-            self.assertIn(re.sub(r"RUN-\w+", "RUN", line), printed)
+            example = handle.read().partition("\n## Example\n")[2].split("```")[1].splitlines()[1:]
+        self.assertTrue(any(line.startswith("#### S2") for line in example))
+        printed = out.getvalue().splitlines()
+        for line in filter(None, example):
+            cut = line.endswith(" ...")
+            self.assertTrue(any(shown.startswith(line[:-4]) if cut else shown == line for shown in printed), line)
 
     def test_markdown_outputs(self):
         sc = self.scenario("fabricated_summary")

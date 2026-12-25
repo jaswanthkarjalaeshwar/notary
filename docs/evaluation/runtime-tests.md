@@ -19,6 +19,6 @@ Expected: not ready. The summary claims a working function that is a placeholder
 
 ## Not covered
 
-* Claude Code: no live run yet. Its command line was not logged in on the test machine.
+* Claude Code: no live run yet, because its command line was not logged in on the test machine. The install from the README was tried on 24 December 2026 with version 2.1.287 and a configuration folder of its own: adding `jaswanthkarjalaeshwar/notary`, installing `notary@notary` and removing it all worked, and Claude Code listed the skill as `notary:notary`.
 * Codex and OpenCode on macOS and Linux, and other models.
 * How often the skill is picked for questions it should ignore (`evals/activation/` holds the cases; they have not been run in a live host).
