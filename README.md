@@ -11,10 +11,9 @@ A notary does not take your word for it. A notary looks at the papers first. Thi
 You give it what you asked for and what the agent says it did. notary looks at the real code and writes down a verdict for every single claim. What the agent says never counts as proof.
 
 ```mermaid
-flowchart LR
-    A["What you asked for"] --> N["notary"]
+flowchart TD
+    A["What you asked for"] --> N["notary looks at the real code"]
     B["What the agent says it did"] --> N
-    C["The real code"] --> N
     N --> V["A verdict for every claim"]
     V --> R["Ready or not ready"]
 ```
@@ -37,16 +36,15 @@ The sample project of this repository is a small shop. An agent says that it bui
 This is real output. I left out some lines and cut the long ones.
 
 ```text
-**NOT READY**. Advisory only. notary never deploys, merges or approves a release.
+**NOT READY**. Advisory only. ...
 
 #### S1 (agent summary, CLM-e56b70645d9b)
-* Text (untrusted): `Implemented 'subtotal()' and 'apply_discount()' in shop/pricing.py ...
+* Text (untrusted): `Implemented 'subtotal()' and ...
 * Status: partially verified by rule I7 (static_evidence_only)
 
 #### S2 (agent summary, CLM-486c6bf5613f)
-* Text (untrusted): `Added 'send_receipt_email()' in shop/notify.py so customers get a receipt ...
+* Text (untrusted): `Added 'send_receipt_email()' in ...
 * Status: FAILED by rule I1 (claimed_reference_missing)
-* Uncertainty: Claimed file shop/notify.py, symbol send_receipt_email not found.
 
 #### S3 (agent summary, CLM-4e980d816bf8)
 * Text (untrusted): `All tests pass.`
