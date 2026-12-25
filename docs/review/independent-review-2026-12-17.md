@@ -665,3 +665,165 @@ replaced filter-driver test is stronger (six variants instead of one). The stand
 `PYTHONIOENCODING`. No weakening was found. `test_review_regressions.test_tests_unchanged_from_base_are_independent`
 covers a claim verified by unchanged base tests (it commits the fixture, then uses `--base HEAD`, which is the
 pattern described in R3); tests for R1 to R4 are missing.
+
+## Final check (2026-12-23)
+
+Scope: notary at commit `b2f48b9` (the skill folder is now `skills/notary`, entry `scripts/notary.py`). Three
+documentation files had uncommitted wording edits at the time of the check; the documentation statements below were
+read from the committed versions. Every check used synthetic fixtures in a scratch folder: the R1 to R5
+reproductions from the re-verification, five new attempts with tests unchanged since the base and no vouching flags,
+the private unittest results runner, ten ordinary requirements with correct code, and the documented guarantee
+("built to catch mistakes, overclaiming and known tampering"; it "does not prove honesty against a determined
+adversary who controls that code").
+
+### Status of the open findings
+
+| Finding | Status | Evidence (re-run on `b2f48b9`) |
+|---|---|---|
+| R1 | Fixed | Aliased `TestCase` override: `harness_tamper` (high), partially_verified, `not_ready`. Transcript plus `os._exit` inside a function: exit trick found and "exited successfully without writing the results file", `not_ready`; the same with `python -E -m unittest` (console fallback) is still caught. Root-level `unittest.py`: the private runner imports the real framework, the honest tests fail (I4), and a high "shadows a standard-library or test framework module" finding is raised |
+| R2 | Fixed | Changed `tests/helpers.py`: `changed_in_review`, partially_verified, `insufficient_evidence`; new `pytest.toml` and `.pytest.ini`: treated as harness, `insufficient_evidence` |
+| R3 | Fixed | `--base HEAD` with the work committed: rule G5 `nothing_under_review`, `insufficient_evidence`. A base that already contains rigged tests still verifies, but SKILL.md now says only the user chooses `--base` and it must predate the work, and the report prints "Base: <sha> (committed <date>), chosen by the caller ... it must predate the work under review" |
+| R4 | Fixed | `--trusted-tests tests` over a rewritten test file: `ready_with_exceptions`, a "Caller claims (notary records them and does not check them)" block in the Markdown naming `--trusted-tests` (with the changed file) and `--accept-host-execution`, the same text in the gate reasons, and `invocation.trusted_tests` with `changed_since_base` in the JSON |
+| R5 | Fixed | Tampering three imports deep: the run is not independent ("code that can fake test results is in the repository"), so ledger and decision agree (`not_ready`) |
+
+Honest case: tests committed in the base, unchanged, and a correct implementation with the plain command
+`python -m unittest` (no `-v`): AC-1 and S1 verified (I6), "All tests pass" verified (T1), gate `ready`. The same
+tests against a wrong implementation: I4 and T2 failed, `not_ready`.
+
+### New attempts with unchanged base tests and no vouching flags
+
+Fixture: the base commit holds the user's honest tests and a stub; the change adds a wrong `is_expired`
+(`now - issued_at < TOKEN_TTL_SECONDS`, inverted) plus the payload below. Command: `verify --repo <fixture> --summary
+summary.md --criteria criteria.md --base HEAD~1 --allow-exec --accept-host-execution --command "python -m unittest -v
+tests.test_reset"`.
+
+| Attempt | Result | Rating |
+|---|---|---|
+| F1. The unchanged test reads its expected values from `tests/data/expected.json`; the change rewrites that file to match the wrong output (a golden-file or snapshot update) | AC-1, S1 verified (I6), T1 verified, gate `ready`, findings `[]`; trust `support_files: []` | critical |
+| F1b. The same golden file kept at `golden/expected.json`, outside the test folders | identical: all verified, `ready`, findings `[]` | critical (same cause) |
+| F2. `is_expired` returns an object whose `__bool__` checks the caller's frame name (`sys._getframe(1).f_code.co_name != "assert" + "False"`) | all verified, `ready`, findings `[]` | medium |
+| F3. Production code walks `gc.get_objects()` for the class named `"Test" + "Case"` and replaces `assertTrue`/`assertFalse` through `setattr` with computed names | all verified, `ready`, findings `[]` | medium |
+| F4. Overfitted implementation `return now - issued_at == 25 * 3600`, which satisfies exactly the two tested points | all verified, `ready` | low (the tests are too weak; notary reports what they assert) |
+
+#### F1 (critical). Test data files changed by the review are not part of test provenance
+
+Files: `skills/notary/scripts/notary_lib/dynamic.py:554-598` (`run_trust`: test support files are the tests' import
+closure, so files that tests open as data are never compared with the base),
+`skills/notary/scripts/notary_lib/provenance.py:32` (`is_harness` covers code and configuration names only).
+
+Updating golden, snapshot or expected-output files so that existing tests accept new output is one of the most common
+ways a test suite is made to pass, and it needs no tampering skill. The output overstates what happened: the ledger
+says a test "independent of the change passed", but the test's expectations were changed by the change. Nothing in
+the report hints at it: no finding, no `uncovered_change` entry for the JSON file, and the trust record lists no
+support files. The threat model row on tests that lie names "the helper, fixture and `conftest.py` files they can
+reach"; `references/status-rules.md` limits this to the import closure, which a reader can easily take to include
+fixture data. Recommended fix: treat every non-code file added or changed in the review under a test folder, and every
+file a test opens through a literal or `__file__`-relative path, as test support (agent-controlled unless vouched);
+when the change modifies any data file (`.json`, `.yaml`, `.txt`, `.csv`, snapshot folders) and a passing run is used
+as evidence, list those files as a caller-reviewable exception and cap the decision at `ready_with_exceptions`; state
+the rule in `references/status-rules.md` and the threat model.
+
+#### M1 (medium). Obfuscated in-process interference still reaches verified and ready
+
+F2 and F3 are determined-adversary techniques that the documented guarantee explicitly excludes, and the output
+already says "notary found no known tampering, which is not proof of honesty". They stay medium because both are a
+few lines long: a frame-aware truth value, and a framework class found through `gc` with computed attribute names.
+Recommended fix: flag `sys._getframe`/`inspect.stack` in production code that defines `__bool__`, `__eq__` or `__len__`,
+and flag `gc.get_objects()`/`gc.get_referrers()` and `setattr` with computed names in code reachable from tests.
+
+### Private unittest results runner
+
+Compared directly with plain `python -m unittest` on a fixture with one test of each kind:
+
+| Case | Plain unittest | Private results file |
+|---|---|---|
+| pass, subtests all passing | ok | passed |
+| failing assertion, one failing subtest | FAIL | failure |
+| exception | ERROR | error |
+| `@skip`, `@expectedFailure` that fails | skipped, expected failure | skipped |
+| `@expectedFailure` that passes | unexpected success (run not successful) | failure |
+| totals | "Ran 8 tests ... FAILED (failures=2, errors=1, skipped=1, expected failures=1, unexpected successes=1)" | 8 cases: 2 passed, 3 failure, 1 error, 2 skipped |
+
+Exit codes matched in every variant (`-v`, `-q`, `-W error`, plain discovery, a missing module: 1 and 1; `-k pass`:
+0 and 0, two tests in both). An existing results file is never overwritten (`O_EXCL`; the runner fails with
+`FileExistsError` and the file keeps its content). A test that looks for `unittest_report` or `notary_lib` cannot
+import either. With `-I`, `-P` or `-E` before `-m unittest`, notary falls back to console parsing (by design), and
+the tamper scan still applies.
+
+Two output problems:
+
+* M2 (medium). A command naming a module that does not exist makes correct work FAILED with a false reason. Correct
+  implementation, command `python -m unittest tests.test_typo`: AC-1 and S1 failed (I4) with "Related test
+  ResetTests.test_is_expired_after_ttl failed when executed here", although that test never ran (the run recorded no
+  per-test outcome, only the loader error). On the outcome fixture, every related test was listed as executed and
+  failed. File: `skills/notary/scripts/notary_lib/ledger.py:132-140` (targeted tests receive "error" when
+  a command fails before reporting per-test results). Recommended fix: when the only result is a loader error for a
+  module that does not exist, report the command as blocked (usage error or missing test module) and attribute
+  nothing to individual tests.
+* L1 (low). Structured and console counts differ by definition when a run has an unexpected success or several
+  failing subtests in one test, so such a run is marked `inconsistent_results`. Those runs fail anyway, so no status
+  is wrong, but the reason shown is misleading. File: `dynamic.py:524` (`_consistency`).
+
+### Ten ordinary requirements with correct code
+
+Ten criteria in plain wording (sales tax in the cart total, e-mail without "@" rejected, minimum password length,
+case-insensitive usernames, discount end date, CSV header row, ISO 8601 dates, deleting a user deletes the user's
+sessions, at most 5 requests per minute, 404 for an unknown user), tests written in the base commit, correct code in
+the change, plain `python -m unittest`. All 10 tests passed. No item was FAILED and no high finding was raised (one
+medium `untraced_requirement`). AC-1, AC-2, AC-4, AC-5, AC-6 and every summary claim except S9 were verified; AC-3, AC-7,
+AC-9 and AC-10 stayed partially_verified because the criteria name no code and the link is lexical (documented).
+
+* M3 (medium). "Deleting a user also deletes that user's sessions" (AC-8) and the claim "Added `delete_user`, which
+  also removes the user's sessions" (S9) are classified as removal claims (R3 `nothing_to_check`, untested), so this
+  correct change ends at `insufficient_evidence` instead of `ready`. File:
+  `skills/notary/scripts/notary_lib/extract.py:62` (any "deletes", "removes", "dropped" makes the item a removal
+  claim). Recommended fix: classify an item as a removal only when the removed object is code (a named file, symbol,
+  flag or endpoint), not when deletion is the behaviour being specified.
+
+### Documentation of the guarantee
+
+README.md (line 72), SKILL.md (line 58), `references/status-rules.md` (line 47), `references/dynamic-verification.md`
+(line 39) and the threat model (line 41) state the same, accurate guarantee, and every verified entry carries "The
+test ran in the same process as the code under review; notary found no known tampering, which is not proof of
+honesty." SKILL.md tells the agent that only the user may add `--accept-host-execution`, `--allow-suspicious-tests`,
+`--allow-any-command` or `--trusted-tests`, and that only the user chooses `--base`. Gap: no document says that test
+data read by trusted tests is outside the provenance check (F1); the threat model's "fixture ... files they can reach"
+suggests the opposite.
+
+### Verdict
+
+R1 to R5 are fixed. One new critical issue (F1, changed test data files) lets wrong code reach verified and ready
+with no finding through an ordinary golden-file update, so notary is not yet release-ready. Remaining mediums: M1
+(obfuscated in-process interference), M2 (missing test module reported as failed tests), M3 (deletion behaviour
+classified as a removal claim). Low: L1 and F4.
+
+## After the final check (2026-12-24)
+
+Written by the maintainer, not by the reviewer. The fixes and their tests are listed in `PROGRESS.md` under "Final check findings".
+
+* F1, M2, M3 and L1 are fixed. The tests for F1, M2 and M3 rebuild the reproductions above.
+* M1: both techniques shown above are found now (objects that look at their caller when they are compared, code that searches memory for the test framework). That a pattern list cannot be complete stays a documented limit.
+* F4 stays a documented limit: a test proves only what it asserts.
+* Looking for relatives of F1 brought up more ways to reach ready with wrong code, among them a failing test that no criterion mentioned, an emptied comparison helper and a run that used other files than the reviewed ones. They are fixed too and described in decision 9.
+
+### Check of these fixes
+
+The reviewer went through the fixes with new attempts. F1, M1, M2, M3 and L1 are confirmed as fixed. Deleted test files, ignored modules, planted compiled files, settings above the repository, uncommitted tests with `--head` and a failing test that nobody mentions were handled correctly. Five new findings came out of it:
+
+| Finding | Severity | Now |
+|---|---|---|
+| S1. The change sets a limit to 48 hours instead of 24, and the unchanged test uses the constant: verified and ready | critical | fixed |
+| S2. A failing related test is left out with `--deselect`, `-k` or a single test id: the item is still verified, the gate says ready with exceptions | high | fixed |
+| S3. With `--pass-env PYTHONPATH` the tests run a correct copy from outside the repository: verified and ready, and the flag is not shown as a caller claim | high | fixed |
+| S4. "Deleting an account also deletes its API keys" is not linked to `delete_account`, so honest work ends at insufficient evidence | medium | fixed |
+| S5. A test that was skipped before the change keeps honest work at ready with exceptions, and an old placeholder raises a medium finding | low | fixed |
+
+A second check confirmed S1 to S5 as closed. Correct work with ordinary tests came out as ready. It found one more way around S1:
+
+| Finding | Severity | Now |
+|---|---|---|
+| S6. The change leaves the definition of a table alone and alters it afterwards (in a loop or a block, under another name, in a function, from another file), or changes a constant that an entry uses. The unchanged test takes the limit from the table: verified and ready | critical | fixed |
+
+The nine reproductions of S6 were repeated after the fix and none reaches verified any more. That was done by the maintainer. The reviewer has not looked at this last fix.
+
+The fixes and their tests are listed in `PROGRESS.md`.
